@@ -1,0 +1,6 @@
+{
+  "name": "MONDAY — Personal AI Assistant",
+  "description": "Personal AI assistant with an interactive 3D crimson orbital core, live grounded research briefings, voice interaction, synchronized mobile companion, and explicit permission-based computer control.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
