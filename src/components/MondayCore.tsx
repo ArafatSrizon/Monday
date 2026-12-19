@@ -1,12 +1,15 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
+import type { AudioMetrics } from '../../shared/types';
 
 export type CoreMode = 'tilted' | 'frontal' | 'docked';
-export type CoreStatus = 'idle' | 'listening' | 'thinking' | 'speaking' | 'stopped';
+export type CoreStatus = 'idle' | 'listening' | 'thinking' | 'speaking' | 'interrupted' | 'error' | 'stopped';
 
 interface MondayCoreProps {
   mode: CoreMode;
   status: CoreStatus;
   audioLevel: number; // 0 to 1
+  audioMetricsRef?: MutableRefObject<AudioMetrics>;
+  spectrumBinsRef?: MutableRefObject<Float32Array | null>;
   compact?: boolean;
   onClick?: () => void;
   ariaLabel?: string;
@@ -45,6 +48,8 @@ export function MondayCore({
   mode,
   status,
   audioLevel,
+  audioMetricsRef,
+  spectrumBinsRef,
   compact = false,
   onClick,
   ariaLabel = 'Toggle voice interaction with MONDAY',
@@ -57,10 +62,17 @@ export function MondayCore({
     audioLevel,
     compact,
   });
+  const metricsHolderRef = useRef(audioMetricsRef);
+  const spectrumHolderRef = useRef(spectrumBinsRef);
 
   useEffect(() => {
     stateRef.current = { mode, status, audioLevel, compact };
   }, [mode, status, audioLevel, compact]);
+
+  useEffect(() => {
+    metricsHolderRef.current = audioMetricsRef;
+    spectrumHolderRef.current = spectrumBinsRef;
+  }, [audioMetricsRef, spectrumBinsRef]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -127,32 +139,72 @@ export function MondayCore({
       const targetTilt = m === 'tilted' ? 1 : 0;
       curTilt += (targetTilt - curTilt) * Math.min(1, dt * 4.5);
 
+      const liveMetrics = metricsHolderRef.current?.current;
+      const realRms = liveMetrics ? liveMetrics.rms : level;
+      const realBass = liveMetrics ? liveMetrics.bass : realRms * 0.7;
+      const realMid = liveMetrics ? liveMetrics.mid : realRms * 0.6;
+      const realTreble = liveMetrics ? liveMetrics.treble : realRms * 0.4;
+      const realPeak = liveMetrics ? liveMetrics.peak : realRms;
+      const realCentroid = liveMetrics ? liveMetrics.centroid : 0;
+      const spectrumBins = spectrumHolderRef.current?.current || null;
+      const hasLiveAudio = Boolean(liveMetrics?.active) || realRms > 0.025;
+
       const baseTargetEnergy =
         st === 'stopped'
           ? 0
+          : st === 'error'
+          ? 0.24
+          : st === 'interrupted'
+          ? 0.14
           : st === 'speaking'
-          ? Math.max(0.28, level)
+          ? Math.max(0.08, realRms * 1.15 + realBass * 0.35)
           : st === 'listening'
-          ? Math.max(0.22, level)
+          ? Math.max(0.06, realRms * 1.2 + realMid * 0.25)
           : st === 'thinking'
-          ? 0.18 + Math.sin(t * 5) * 0.1
-          : level * 0.4;
-      curEnergy += (baseTargetEnergy - curEnergy) * Math.min(1, dt * 9);
+          ? 0.16 + Math.sin(t * 4.2) * 0.08
+          : realRms * 0.5;
+      curEnergy += (baseTargetEnergy - curEnergy) * Math.min(1, dt * 14);
 
       const cx = w / 2;
       const cy = h / 2;
       const minDim = Math.min(w, h);
       const baseR = m === 'docked' ? minDim * 0.34 : minDim * 0.23;
-      const pulseR = baseR * (1 + curEnergy * 0.085 + (st === 'thinking' ? Math.sin(t * 4.2) * 0.03 : 0));
+      const bassExpand = hasLiveAudio ? realBass * 0.085 + realPeak * 0.03 : 0;
+      const pulseR =
+        baseR *
+        (1 +
+          curEnergy * 0.065 +
+          bassExpand +
+          (st === 'thinking' ? Math.sin(t * 4.2) * 0.025 : 0));
 
-      const accentMain = st === 'stopped' ? '239, 68, 68' : '255, 31, 90';
-      const accentSoft = st === 'stopped' ? '248, 113, 113' : '255, 84, 134';
-      const accentCore = st === 'listening' ? '255, 224, 234' : '255, 240, 245';
+      const accentMain =
+        st === 'stopped'
+          ? '239, 68, 68'
+          : st === 'error'
+          ? '244, 63, 94'
+          : st === 'interrupted'
+          ? '251, 113, 133'
+          : '255, 31, 90';
+      const accentSoft =
+        st === 'stopped'
+          ? '248, 113, 113'
+          : st === 'error'
+          ? '251, 146, 60'
+          : '255, 84, 134';
+      const accentCore =
+        st === 'listening'
+          ? '255, 224, 234'
+          : st === 'interrupted'
+          ? '255, 210, 220'
+          : '255, 240, 245';
 
-      // Ambient crimson halo behind core
+      // Ambient crimson halo behind core (brightness modulated by real spectral centroid & RMS)
       const halo = ctx.createRadialGradient(cx, cy, pulseR * 0.2, cx, cy, pulseR * 2.1);
-      halo.addColorStop(0, `rgba(${accentMain}, ${0.22 + curEnergy * 0.18})`);
-      halo.addColorStop(0.42, `rgba(${accentMain}, ${0.09 + curEnergy * 0.08})`);
+      halo.addColorStop(
+        0,
+        `rgba(${accentMain}, ${Math.min(0.55, 0.2 + curEnergy * 0.22 + realCentroid * 0.08)})`
+      );
+      halo.addColorStop(0.42, `rgba(${accentMain}, ${Math.min(0.28, 0.08 + curEnergy * 0.1 + realBass * 0.06)})`);
       halo.addColorStop(1, 'rgba(3, 3, 6, 0)');
       ctx.fillStyle = halo;
       ctx.beginPath();
@@ -257,24 +309,39 @@ export function MondayCore({
         }
       }
 
-      // Precision radial tick ring (visible most vividly in frontal & docked modes)
+      // Precision radial tick ring driven by real FFT frequency bins when audio is active
       const tickAlpha = 1 - curTilt * 0.68;
       if (tickAlpha > 0.1) {
         const tickCount = m === 'docked' ? 36 : 72;
         const innerTickR = pulseR * 1.12;
         ctx.save();
         ctx.translate(cx, cy);
-        ctx.rotate(t * 0.08);
+        ctx.rotate(t * (0.06 + realTreble * 0.08));
         for (let i = 0; i < tickCount; i++) {
           const a = (i / tickCount) * Math.PI * 2;
           const major = i % 6 === 0;
-          const wave = Math.sin(a * 6 + t * 5.2) * 0.5 + 0.5;
+          const binIdx = spectrumBins && spectrumBins.length > 0
+            ? Math.min(spectrumBins.length - 1, Math.floor((i / tickCount) * spectrumBins.length))
+            : -1;
+          const mirroredIdx =
+            spectrumBins && spectrumBins.length > 0
+              ? Math.abs(((i % tickCount) < tickCount / 2 ? i : tickCount - 1 - i))
+              : 0;
+          const binVal =
+            spectrumBins && spectrumBins.length > 0 && (st === 'speaking' || st === 'listening' || hasLiveAudio)
+              ? spectrumBins[Math.min(spectrumBins.length - 1, mirroredIdx % spectrumBins.length)] || (binIdx >= 0 ? spectrumBins[binIdx] : 0)
+              : 0;
+          const idleShimmer =
+            st === 'thinking'
+              ? (Math.sin(a * 4 + t * 4.5) * 0.5 + 0.5) * 0.35
+              : 0;
+          const energyMag = st === 'speaking' || st === 'listening' || hasLiveAudio ? binVal : idleShimmer;
           const len =
             (major ? (m === 'docked' ? 6 : 11) : m === 'docked' ? 3 : 5) +
-            curEnergy * wave * (m === 'docked' ? 8 : 22);
+            energyMag * (m === 'docked' ? 12 : 34);
           ctx.strokeStyle = major
-            ? `rgba(255, 255, 255, ${tickAlpha * 0.65})`
-            : `rgba(${accentSoft}, ${tickAlpha * (0.28 + curEnergy * 0.45)})`;
+            ? `rgba(255, 255, 255, ${tickAlpha * Math.min(0.95, 0.55 + energyMag * 0.4)})`
+            : `rgba(${accentSoft}, ${tickAlpha * Math.min(0.95, 0.25 + energyMag * 0.68)})`;
           ctx.lineWidth = major ? 1.4 : 0.9;
           ctx.beginPath();
           ctx.moveTo(Math.cos(a) * innerTickR, Math.sin(a) * innerTickR);
@@ -305,7 +372,13 @@ export function MondayCore({
             ? `rgba(${accentMain}, ${twinkle * 0.9})`
             : `rgba(${accentSoft}, ${twinkle * 0.72})`;
         ctx.beginPath();
-        ctx.arc(px, py, (m === 'docked' ? p.size * 0.6 : p.size) * (1 + curEnergy * 0.2), 0, Math.PI * 2);
+        ctx.arc(
+          px,
+          py,
+          (m === 'docked' ? p.size * 0.6 : p.size) * (1 + curEnergy * 0.16 + realTreble * 0.25),
+          0,
+          Math.PI * 2
+        );
         ctx.fill();
       }
 

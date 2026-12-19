@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Archive,
   Check,
@@ -21,15 +21,18 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  AssistantVoice,
   AuthSessionInfo,
   EpistemicStatus,
   FolderPermission,
+  LanguagePreference,
+  ListeningMode,
   MemoryItem,
   MondayAppState,
   MondayConfig,
   PermissionSettings,
+  VoiceSettings,
 } from '../../shared/types';
+import { isLocalWakeWordSupported, listAudioDevices, type AudioDeviceLists } from '../lib/localWakeWord';
 
 export type DrawerTab = 'history' | 'safety' | 'config' | 'android' | null;
 
@@ -38,6 +41,7 @@ interface DesktopPanelsProps {
   state: MondayAppState;
   authSession: AuthSessionInfo | null;
   isSending: boolean;
+  wakeWordStatus?: 'off' | 'active' | 'paused' | 'unavailable' | 'denied';
   onClose: () => void;
   onSendMessage: (text: string) => Promise<void>;
   onStartResearch: (topic: string) => Promise<void>;
@@ -69,12 +73,22 @@ interface DesktopPanelsProps {
   onOpenMobileMode: () => void;
 }
 
-const VOICES: Array<{ id: AssistantVoice; note: string }> = [
-  { id: 'Kore', note: 'Poised, warm, articulate' },
-  { id: 'Zephyr', note: 'Crisp, bright, composed' },
-  { id: 'Charon', note: 'Calm, deep, measured' },
-  { id: 'Fenrir', note: 'Direct, steady baritone' },
-  { id: 'Puck', note: 'Quick, expressive, light' },
+const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
+  speed: 1.0,
+  volume: 0.92,
+  languagePreference: 'auto',
+  wakeWordEnabled: false,
+  allowInterrupt: true,
+  listeningMode: 'push-to-talk',
+  preferredMicId: '',
+  preferredSpeakerId: '',
+};
+
+const LANGUAGE_OPTIONS: Array<{ id: LanguagePreference; label: string }> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'en-US', label: 'English' },
+  { id: 'bn-BD', label: 'Bangla (বাংলা)' },
+  { id: 'mixed', label: 'Mixed' },
 ];
 
 const ALLOWLIST_SNIPPETS = ['whoami', 'uptime', 'date', 'node -v', 'ls notes', 'ls reports'];
@@ -110,8 +124,40 @@ export function DesktopPanels(props: DesktopPanelsProps) {
   const [viewingFile, setViewingFile] = useState<{ path: string; content: string } | null>(null);
   const [ownerDraft, setOwnerDraft] = useState(state.config.ownerName);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceLists>({
+    microphones: [],
+    speakers: [],
+    sinkSelectionSupported: false,
+  });
+
+  useEffect(() => {
+    if (activeTab !== 'config') return;
+    let mounted = true;
+    void listAudioDevices().then((lists) => {
+      if (mounted) setAudioDevices(lists);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab]);
 
   if (!activeTab) return null;
+
+  const voiceSettings: VoiceSettings = {
+    ...DEFAULT_VOICE_SETTINGS,
+    ...(state.config.voiceSettings || {}),
+  };
+
+  const patchVoiceSettings = (patch: Partial<VoiceSettings>) => {
+    void props.onUpdateConfig({
+      voiceSettings: {
+        ...voiceSettings,
+        ...patch,
+      },
+    });
+  };
+
+  const wakeSupported = isLocalWakeWordSupported();
 
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const mobileUrl = `${window.location.origin}/?mode=mobile`;
@@ -669,29 +715,27 @@ export function DesktopPanels(props: DesktopPanelsProps) {
               </div>
             </div>
 
-            {/* Voice System */}
-            <div className="space-y-2.5 border-b border-slate-800 pb-5">
-              <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
-                Voice Presentation
+            {/* Voice Core (Single Established Identity) */}
+            <div className="space-y-3.5 border-b border-slate-800 pb-5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+                  MONDAY Voice Core
+                </span>
+                <span className="font-mono text-[10px] text-[#ff8aa8]">
+                  Single Identity · {state.config.voice}
+                </span>
               </div>
-              <div className="grid grid-cols-1 gap-1.5">
-                {VOICES.map((v) => (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => void props.onUpdateConfig({ voice: v.id })}
-                    className={`flex items-center justify-between px-3 py-2 border text-left transition-colors ${
-                      state.config.voice === v.id
-                        ? 'border-white bg-white/10 text-white'
-                        : 'border-slate-800 text-slate-300 hover:border-slate-600'
-                    }`}
-                  >
-                    <span className="font-mono text-[11px]">{v.id}</span>
-                    <span className="text-[11px] text-slate-400">{v.note}</span>
-                  </button>
-                ))}
+
+              <div className="border border-slate-800/90 bg-[#070b14] p-3 space-y-1">
+                <p className="text-[12px] text-slate-100 font-medium">
+                  Soft, warm, composed feminine voice
+                </p>
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  Consistent delivery across 9 contexts (normal, technical, question, instruction, amused, concerned, serious, encouraging, urgent) with English, Bangla, and mixed-script pacing.
+                </p>
               </div>
-              <div className="flex items-center justify-between pt-2">
+
+              <div className="flex items-center justify-between">
                 <span className="text-[13px] text-slate-200">Spoken Replies (TTS)</span>
                 <button
                   type="button"
@@ -700,6 +744,173 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                 >
                   {state.config.ttsEnabled ? 'On' : 'Off'}
                 </button>
+              </div>
+
+              {/* Language Preference */}
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+                  Language Preference
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {LANGUAGE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patchVoiceSettings({ languagePreference: opt.id })}
+                      className={`px-2.5 py-1.5 border font-mono text-[10px] text-left transition-colors ${
+                        voiceSettings.languagePreference === opt.id
+                          ? 'border-white bg-white/10 text-white'
+                          : 'border-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Speed & Volume */}
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                    <span>SPEED</span>
+                    <span className="text-slate-200 tabular-nums">{voiceSettings.speed.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.75}
+                    max={1.35}
+                    step={0.05}
+                    value={voiceSettings.speed}
+                    onChange={(e) => patchVoiceSettings({ speed: Number(e.target.value) })}
+                    className="w-full accent-[#ff1f5a]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                    <span>VOLUME</span>
+                    <span className="text-slate-200 tabular-nums">{Math.round(voiceSettings.volume * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={voiceSettings.volume}
+                    onChange={(e) => patchVoiceSettings({ volume: Number(e.target.value) })}
+                    className="w-full accent-[#ff1f5a]"
+                  />
+                </label>
+              </div>
+
+              {/* Listening Mode & Wake Word */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[12px] text-slate-200">Listening Mode</span>
+                  <div className="flex gap-1">
+                    {(['push-to-talk', 'wake-word'] as ListeningMode[]).map((modeOpt) => (
+                      <button
+                        key={modeOpt}
+                        type="button"
+                        onClick={() =>
+                          patchVoiceSettings({
+                            listeningMode: modeOpt,
+                            wakeWordEnabled: modeOpt === 'wake-word' ? true : voiceSettings.wakeWordEnabled,
+                          })
+                        }
+                        className={`hud-btn text-[10px] ${
+                          voiceSettings.listeningMode === modeOpt ? 'hud-btn-active' : 'opacity-70'
+                        }`}
+                      >
+                        {modeOpt === 'push-to-talk' ? 'Push-to-Talk' : 'Wake-Word'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <div className="min-w-0 pr-2">
+                    <p className="text-[12px] text-slate-200">Wake-Word (“MONDAY”)</p>
+                    <p className="text-[10px] text-slate-500">
+                      {!wakeSupported
+                        ? 'Unavailable in this browser'
+                        : props.wakeWordStatus && props.wakeWordStatus !== 'off'
+                        ? `Local listener: ${props.wakeWordStatus}`
+                        : 'Local only — never streams audio to Gemini'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!wakeSupported}
+                    onClick={() =>
+                      patchVoiceSettings({
+                        wakeWordEnabled: !voiceSettings.wakeWordEnabled,
+                        listeningMode: !voiceSettings.wakeWordEnabled ? 'wake-word' : 'push-to-talk',
+                      })
+                    }
+                    className={`hud-btn disabled:opacity-40 ${voiceSettings.wakeWordEnabled ? 'hud-btn-active' : ''}`}
+                  >
+                    {voiceSettings.wakeWordEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-[12px] text-slate-200">Allow Speaking Interruption</span>
+                  <button
+                    type="button"
+                    onClick={() => patchVoiceSettings({ allowInterrupt: !voiceSettings.allowInterrupt })}
+                    className={`hud-btn ${voiceSettings.allowInterrupt ? 'hud-btn-active' : ''}`}
+                  >
+                    {voiceSettings.allowInterrupt ? 'On' : 'Off'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Microphone & Speaker Device Selection */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[12px] text-slate-300 shrink-0" htmlFor="monday-mic-select">
+                    Microphone
+                  </label>
+                  <select
+                    id="monday-mic-select"
+                    value={voiceSettings.preferredMicId}
+                    onChange={(e) => patchVoiceSettings({ preferredMicId: e.target.value })}
+                    className="hud-btn bg-[#050911] max-w-[210px] truncate cursor-pointer"
+                  >
+                    <option value="">System Default</option>
+                    {audioDevices.microphones.map((m) => (
+                      <option key={m.deviceId} value={m.deviceId}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[12px] text-slate-300 shrink-0" htmlFor="monday-spk-select">
+                    Speaker Output
+                  </label>
+                  <select
+                    id="monday-spk-select"
+                    value={voiceSettings.preferredSpeakerId}
+                    disabled={!audioDevices.sinkSelectionSupported}
+                    onChange={(e) => patchVoiceSettings({ preferredSpeakerId: e.target.value })}
+                    className="hud-btn bg-[#050911] max-w-[210px] truncate cursor-pointer disabled:opacity-45"
+                  >
+                    <option value="">
+                      {audioDevices.sinkSelectionSupported ? 'System Default' : 'Browser Default'}
+                    </option>
+                    {audioDevices.speakers.map((s) => (
+                      <option key={s.deviceId} value={s.deviceId}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <p className="font-mono text-[9.5px] text-slate-500 leading-relaxed">
+                  Cloud TTS uses the configured Gemini voice provider via a swappable server TtsProvider interface. Fully offline Windows TTS (Piper/Kokoro) requires local installation on your PC.
+                </p>
               </div>
             </div>
 

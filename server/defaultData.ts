@@ -14,6 +14,16 @@ export const DEFAULT_CONFIG: MondayConfig = {
   autoSpeak: true,
   personalityNote:
     'Calm, direct, articulate, lightly dry-witted when appropriate, and willing to challenge flawed assumptions while respecting the owner.',
+  voiceSettings: {
+    speed: 1.0,
+    volume: 0.92,
+    languagePreference: 'auto',
+    wakeWordEnabled: false,
+    allowInterrupt: true,
+    listeningMode: 'push-to-talk',
+    preferredMicId: '',
+    preferredSpeakerId: '',
+  },
 };
 
 export const DEFAULT_FOLDERS: FolderPermission[] = [

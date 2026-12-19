@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { OctagonX, Send } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import type {
   ActivityLogEntry,
+  AudioMetrics,
   AuthSessionInfo,
   AuthStatusResponse,
   BriefingReport,
@@ -16,6 +18,7 @@ import type {
   PermissionSettings,
   ResearchProgress,
   SystemTelemetry,
+  VoiceSettings,
   WorkspaceFileInfo,
   WsEvent,
 } from '../shared/types';
@@ -27,6 +30,32 @@ import { DesktopPanels, type DrawerTab } from './components/DesktopPanels';
 import { MobileCompanion } from './components/MobileCompanion';
 import { EmergencyStopBanner } from './components/EmergencyStopBanner';
 import { AuthGate } from './components/AuthGate';
+import { GmailPanel } from './components/GmailPanel';
+import {
+  clearGmailAccessToken,
+  gmailGoogleSignIn,
+  gmailSignOut,
+  initGmailAuth,
+} from './lib/gmailAuth';
+import {
+  createAnalyzerBuffers,
+  EMPTY_AUDIO_METRICS,
+  resetAudioMetrics,
+  sampleAnalyserMetrics,
+  type AudioAnalyzerBuffers,
+} from './lib/audioAnalyzer';
+import { createLocalWakeWordController } from './lib/localWakeWord';
+
+const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
+  speed: 1.0,
+  volume: 0.92,
+  languagePreference: 'auto',
+  wakeWordEnabled: false,
+  allowInterrupt: true,
+  listeningMode: 'push-to-talk',
+  preferredMicId: '',
+  preferredSpeakerId: '',
+};
 
 type SpeechRecognitionLike = {
   lang: string;
@@ -122,16 +151,33 @@ export default function App() {
   const [usingEnvPasscode, setUsingEnvPasscode] = useState(false);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [pendingReplayText, setPendingReplayText] = useState<string | null>(null);
+  const [gmailOpen, setGmailOpen] = useState(false);
+  const [gmailUser, setGmailUser] = useState<User | null>(null);
+  const [gmailToken, setGmailToken] = useState<string | null>(null);
+  const [gmailSigningIn, setGmailSigningIn] = useState(false);
+  const [gmailAuthNotice, setGmailAuthNotice] = useState<string | null>(null);
+  const [coreFlashStatus, setCoreFlashStatus] = useState<'interrupted' | 'error' | null>(null);
+  const [wakeWordStatus, setWakeWordStatus] = useState<'off' | 'active' | 'paused' | 'unavailable' | 'denied'>('off');
 
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const outputSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const outputAnalyserRef = useRef<AnalyserNode | null>(null);
+  const outputBuffersRef = useRef<AudioAnalyzerBuffers | null>(null);
+  const audioMetricsRef = useRef<AudioMetrics>({ ...EMPTY_AUDIO_METRICS });
+  const spectrumBinsRef = useRef<Float32Array | null>(new Float32Array(72));
   const micStreamRef = useRef<MediaStream | null>(null);
   const micRafRef = useRef<number>(0);
   const speakAnimRef = useRef<number>(0);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const mutedRef = useRef(muted);
   const stopFlagRef = useRef(false);
   const ttsEnabledRef = useRef(true);
+  const isSpeakingRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const voiceSettingsRef = useRef<VoiceSettings>(DEFAULT_VOICE_SETTINGS);
+  const toggleMicRef = useRef<() => void>(() => {});
   const speechSeqRef = useRef(0);
   const latestTranscriptRef = useRef('');
   const submittedTurnRef = useRef(false);
@@ -154,6 +200,38 @@ export default function App() {
     ttsEnabledRef.current = state.config.ttsEnabled;
   }, [state.config.ttsEnabled]);
 
+  useEffect(() => {
+    isSpeakingRef.current = isSpeaking;
+  }, [isSpeaking]);
+
+  useEffect(() => {
+    isListeningRef.current = isListening;
+  }, [isListening]);
+
+  useEffect(() => {
+    voiceSettingsRef.current = {
+      ...DEFAULT_VOICE_SETTINGS,
+      ...(state.config.voiceSettings || {}),
+    };
+    const el = audioElRef.current;
+    if (el) {
+      el.volume = Math.max(0, Math.min(1, voiceSettingsRef.current.volume));
+      el.playbackRate = Math.max(0.75, Math.min(1.35, voiceSettingsRef.current.speed));
+      const setSinkIdFn = (el as { setSinkId?: (id: string) => Promise<void> }).setSinkId;
+      if (typeof setSinkIdFn === 'function' && voiceSettingsRef.current.preferredSpeakerId) {
+        void setSinkIdFn.call(el, voiceSettingsRef.current.preferredSpeakerId).catch(() => {});
+      }
+    }
+  }, [state.config.voiceSettings]);
+
+  const flashCoreState = useCallback((status: 'interrupted' | 'error', durationMs = 1100) => {
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    setCoreFlashStatus(status);
+    flashTimerRef.current = setTimeout(() => {
+      setCoreFlashStatus((prev) => (prev === status ? null : prev));
+    }, durationMs);
+  }, []);
+
   const unlockAudio = useCallback(() => {
     try {
       const AudioCtx =
@@ -174,18 +252,19 @@ export default function App() {
 
   const showError = useCallback((msg: string) => {
     console.error('[MONDAY Voice Error]', msg);
+    flashCoreState('error', 1800);
     setErrorToast(msg);
     setTimeout(() => {
       setErrorToast((prev) => (prev === msg ? null : prev));
     }, 6500);
-  }, []);
+  }, [flashCoreState]);
 
-  const stopSpeech = useCallback(() => {
+  const stopSpeech = useCallback((markInterrupted = false) => {
+    const wasSpeaking = isSpeakingRef.current;
     speechSeqRef.current += 1;
     if (audioElRef.current) {
       audioElRef.current.pause();
       audioElRef.current.currentTime = 0;
-      audioElRef.current = null;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
@@ -194,9 +273,13 @@ export default function App() {
       cancelAnimationFrame(speakAnimRef.current);
       speakAnimRef.current = 0;
     }
+    resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
     setIsSpeaking(false);
     setAudioLevel(0);
-  }, []);
+    if (markInterrupted && wasSpeaking) {
+      flashCoreState('interrupted', 900);
+    }
+  }, [flashCoreState]);
 
   const cleanupMicStream = useCallback(() => {
     if (micStreamRef.current) {
@@ -207,6 +290,7 @@ export default function App() {
       cancelAnimationFrame(micRafRef.current);
       micRafRef.current = 0;
     }
+    resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
     setIsListening(false);
     setAudioLevel(0);
   }, []);
@@ -232,6 +316,10 @@ export default function App() {
       wsRef.current?.close();
       wsRef.current = null;
       authTokenRef.current = null;
+      clearGmailAccessToken();
+      setGmailToken(null);
+      setGmailUser(null);
+      setGmailOpen(false);
       setSessionToken(null);
       setAuthSession(null);
       setPairedDeviceName(null);
@@ -242,6 +330,58 @@ export default function App() {
     },
     [showError, stopMic, stopSpeech]
   );
+
+  // Listen to Firebase Auth state for Gmail (in-memory token only)
+  useEffect(() => {
+    const unsubscribe = initGmailAuth(
+      (signedInUser, accessToken) => {
+        setGmailUser(signedInUser);
+        setGmailToken(accessToken);
+        setGmailAuthNotice(null);
+      },
+      () => {
+        setGmailUser(null);
+        setGmailToken(null);
+      }
+    );
+    return unsubscribe;
+  }, []);
+
+  const handleGmailSignIn = useCallback(async () => {
+    setGmailSigningIn(true);
+    setGmailAuthNotice(null);
+    try {
+      const result = await gmailGoogleSignIn();
+      setGmailUser(result.user);
+      setGmailToken(result.accessToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setGmailAuthNotice(
+        msg.includes('popup') || msg.includes('closed')
+          ? 'Sign-in was cancelled or blocked. Please allow pop-ups and try again.'
+          : msg || 'Google sign-in failed. Please try again.'
+      );
+    } finally {
+      setGmailSigningIn(false);
+    }
+  }, []);
+
+  const handleGmailSignOut = useCallback(async () => {
+    try {
+      await gmailSignOut();
+    } catch {
+      clearGmailAccessToken();
+    }
+    setGmailUser(null);
+    setGmailToken(null);
+    setGmailAuthNotice(null);
+  }, []);
+
+  const handleGmailTokenExpired = useCallback((message: string) => {
+    clearGmailAccessToken();
+    setGmailToken(null);
+    setGmailAuthNotice(message);
+  }, []);
 
   const apiFetch = useCallback(
     async (input: string, init: RequestInit = {}) => {
@@ -314,50 +454,103 @@ export default function App() {
         }
 
         console.log(`[MONDAY Voice] 8. playback starting seq=${seq} mime=${data.mimeType || 'audio/wav'}`);
-        const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
-        audio.preload = 'auto';
-        audioElRef.current = audio;
+        const vs = voiceSettingsRef.current;
 
-        const animateEnvelope = () => {
-          if (seq !== speechSeqRef.current || !audioElRef.current || audioElRef.current.paused || stopFlagRef.current) {
+        // Reuse a single persistent HTMLAudioElement so MediaElementAudioSourceNode binds once
+        let audio = audioElRef.current;
+        if (!audio) {
+          audio = new Audio();
+          audio.preload = 'auto';
+          audio.crossOrigin = 'anonymous';
+          audioElRef.current = audio;
+        }
+        audio.src = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+        audio.volume = Math.max(0, Math.min(1, vs.volume));
+        audio.playbackRate = Math.max(0.75, Math.min(1.35, vs.speed));
+
+        const setSinkIdFn = (audio as { setSinkId?: (id: string) => Promise<void> }).setSinkId;
+        if (typeof setSinkIdFn === 'function' && vs.preferredSpeakerId) {
+          void setSinkIdFn.call(audio, vs.preferredSpeakerId).catch(() => {});
+        }
+
+        // Attach real Web Audio API AnalyserNode -> destination once per element
+        let analyser = outputAnalyserRef.current;
+        let buffers = outputBuffersRef.current;
+        if (audioCtxRef.current) {
+          if (audioCtxRef.current.state === 'suspended') {
+            await audioCtxRef.current.resume().catch(() => {});
+          }
+          if (!outputSourceRef.current) {
+            try {
+              const src = audioCtxRef.current.createMediaElementSource(audio);
+              const nextAnalyser = audioCtxRef.current.createAnalyser();
+              nextAnalyser.fftSize = 512;
+              nextAnalyser.smoothingTimeConstant = 0.72;
+              src.connect(nextAnalyser);
+              nextAnalyser.connect(audioCtxRef.current.destination);
+              outputSourceRef.current = src;
+              outputAnalyserRef.current = nextAnalyser;
+              outputBuffersRef.current = createAnalyzerBuffers(nextAnalyser, 72);
+            } catch {
+              // Element already connected or unsupported in restricted environment
+            }
+          }
+          analyser = outputAnalyserRef.current;
+          buffers = outputBuffersRef.current;
+        }
+
+        const sampleOutput = () => {
+          if (
+            seq !== speechSeqRef.current ||
+            !audioElRef.current ||
+            audioElRef.current.paused ||
+            stopFlagRef.current
+          ) {
             return;
           }
-          const now = performance.now() / 1000;
-          const lvl = Math.max(
-            0.12,
-            Math.min(0.95, 0.34 + Math.abs(Math.sin(now * 9.5)) * 0.42 + Math.abs(Math.sin(now * 17)) * 0.16)
-          );
-          setAudioLevel(lvl);
-          setPeakLevel((prev) => Math.max(prev * 0.992, lvl));
-          speakAnimRef.current = requestAnimationFrame(animateEnvelope);
+          if (analyser && buffers) {
+            const metrics = sampleAnalyserMetrics(analyser, buffers, audioMetricsRef.current, 1.85);
+            spectrumBinsRef.current = buffers.spectrumBins;
+            setAudioLevel(metrics.rms);
+            setPeakLevel((prev) => Math.max(prev * 0.992, metrics.peak));
+          }
+          speakAnimRef.current = requestAnimationFrame(sampleOutput);
         };
 
         audio.onended = () => {
           if (seq !== speechSeqRef.current) return;
           console.log(`[MONDAY Voice] 8. playback complete seq=${seq}`);
+          if (speakAnimRef.current) {
+            cancelAnimationFrame(speakAnimRef.current);
+            speakAnimRef.current = 0;
+          }
+          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
           setIsSpeaking(false);
           setAudioLevel(0);
-          audioElRef.current = null;
         };
         audio.onerror = () => {
           if (seq !== speechSeqRef.current) return;
+          if (speakAnimRef.current) {
+            cancelAnimationFrame(speakAnimRef.current);
+            speakAnimRef.current = 0;
+          }
+          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
           showError('Audio output playback failed.');
           setPendingReplayText(text);
           setIsSpeaking(false);
           setAudioLevel(0);
-          audioElRef.current = null;
         };
 
         try {
           await audio.play();
-          speakAnimRef.current = requestAnimationFrame(animateEnvelope);
+          speakAnimRef.current = requestAnimationFrame(sampleOutput);
         } catch (playErr) {
           const playMsg = playErr instanceof Error ? playErr.message : String(playErr);
           console.warn('[MONDAY Voice] 8. audio.play blocked:', playMsg);
+          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
           setPendingReplayText(text);
           setIsSpeaking(false);
           setAudioLevel(0);
-          audioElRef.current = null;
           showError('Browser blocked automatic audio playback — click Play Reply.');
         }
       } catch (ttsErr) {
@@ -369,30 +562,18 @@ export default function App() {
         // Fallback to browser SpeechSynthesis if Gemini TTS endpoint errors
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           const utter = new SpeechSynthesisUtterance(text);
-          utter.rate = 0.98;
-          utter.pitch = 0.98;
-          const startOsc = () => {
-            const tick = () => {
-              if (seq !== speechSeqRef.current || !window.speechSynthesis.speaking || stopFlagRef.current) {
-                setIsSpeaking(false);
-                setAudioLevel(0);
-                return;
-              }
-              const lvl = 0.25 + Math.abs(Math.sin(performance.now() / 120)) * 0.35;
-              setAudioLevel(lvl);
-              setPeakLevel((prev) => Math.max(prev * 0.99, lvl));
-              speakAnimRef.current = requestAnimationFrame(tick);
-            };
-            speakAnimRef.current = requestAnimationFrame(tick);
-          };
-          utter.onstart = startOsc;
+          utter.rate = Math.max(0.75, Math.min(1.35, voiceSettingsRef.current.speed));
+          utter.volume = Math.max(0, Math.min(1, voiceSettingsRef.current.volume));
+          utter.lang = voiceSettingsRef.current.languagePreference === 'bn-BD' ? 'bn-BD' : 'en-US';
           utter.onend = () => {
             if (seq !== speechSeqRef.current) return;
+            resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
             setIsSpeaking(false);
             setAudioLevel(0);
           };
           utter.onerror = (e) => {
             if (seq !== speechSeqRef.current) return;
+            resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
             showError(`Voice output failed (${ttsMsg}; speechSynthesis: ${e.error}).`);
             setPendingReplayText(text);
             setIsSpeaking(false);
@@ -713,7 +894,14 @@ export default function App() {
       return;
     }
 
-    stopSpeech();
+    if (isSpeakingRef.current) {
+      if (!voiceSettingsRef.current.allowInterrupt) {
+        return;
+      }
+      stopSpeech(true);
+    } else {
+      stopSpeech();
+    }
     setCoreEngaged(true);
     const SpeechRecCtor =
       (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ||
@@ -726,7 +914,11 @@ export default function App() {
 
     console.log('[MONDAY Voice] 1. requesting microphone stream');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const micId = voiceSettingsRef.current.preferredMicId;
+      const audioConstraints: boolean | MediaTrackConstraints = micId
+        ? { deviceId: { exact: micId } }
+        : true;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       micStreamRef.current = stream;
       if (audioCtxRef.current) {
         if (audioCtxRef.current.state === 'suspended') {
@@ -734,22 +926,17 @@ export default function App() {
         }
         const src = audioCtxRef.current.createMediaStreamSource(stream);
         const analyser = audioCtxRef.current.createAnalyser();
-        analyser.fftSize = 256;
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.68;
         src.connect(analyser);
-        const bins = new Uint8Array(analyser.frequencyBinCount);
+        const buffers = createAnalyzerBuffers(analyser, 72);
 
         const sampleMic = () => {
           if (!micStreamRef.current) return;
-          analyser.getByteTimeDomainData(bins);
-          let sum = 0;
-          for (let i = 0; i < bins.length; i++) {
-            const v = (bins[i] - 128) / 128;
-            sum += v * v;
-          }
-          const rms = Math.sqrt(sum / bins.length);
-          const norm = Math.min(1, rms * 4.5);
-          setAudioLevel(norm);
-          setPeakLevel((prev) => Math.max(prev * 0.992, norm));
+          const metrics = sampleAnalyserMetrics(analyser, buffers, audioMetricsRef.current, 2.8);
+          spectrumBinsRef.current = buffers.spectrumBins;
+          setAudioLevel(metrics.rms);
+          setPeakLevel((prev) => Math.max(prev * 0.992, metrics.peak));
           micRafRef.current = requestAnimationFrame(sampleMic);
         };
         micRafRef.current = requestAnimationFrame(sampleMic);
@@ -761,14 +948,15 @@ export default function App() {
         showError('Microphone permission denied. Allow microphone access in your browser settings.');
         return;
       }
-      if (errName === 'NotFoundError') {
-        showError('No microphone detected on this device.');
+      if (errName === 'NotFoundError' || errName === 'OverconstrainedError') {
+        showError('Selected microphone is unavailable. Switch to System Default in Config.');
         return;
       }
     }
 
     const rec = new SpeechRecCtor();
-    rec.lang = 'en-US';
+    const langPref = voiceSettingsRef.current.languagePreference;
+    rec.lang = langPref === 'bn-BD' ? 'bn-BD' : 'en-US';
     rec.interimResults = true;
     rec.continuous = false;
     recognitionRef.current = rec;
@@ -850,6 +1038,50 @@ export default function App() {
       cleanupMicStream();
     }
   }, [cleanupMicStream, isListening, mobileMode, sendMessage, showError, startResearch, state.emergencyStopped, state.permissions.microphoneEnabled, stopMic, stopSpeech, unlockAudio]);
+
+  useEffect(() => {
+    toggleMicRef.current = () => {
+      void toggleMic();
+    };
+  }, [toggleMic]);
+
+  // Privacy-first local wake-word ("MONDAY") listener — local browser recognition only, never streams to Gemini
+  const wakeActiveSetting =
+    Boolean(sessionToken) &&
+    state.permissions.microphoneEnabled &&
+    !state.emergencyStopped &&
+    !muted &&
+    state.config.voiceSettings?.listeningMode === 'wake-word' &&
+    Boolean(state.config.voiceSettings?.wakeWordEnabled);
+
+  useEffect(() => {
+    if (!wakeActiveSetting) {
+      setWakeWordStatus('off');
+      return;
+    }
+
+    const langPref = state.config.voiceSettings?.languagePreference;
+    const ctrl = createLocalWakeWordController({
+      language: langPref === 'bn-BD' ? 'bn-BD' : 'en-US',
+      cooldownMs: 2800,
+      shouldPause: () =>
+        mutedRef.current ||
+        stopFlagRef.current ||
+        isListeningRef.current ||
+        isSpeakingRef.current,
+      onWake: () => {
+        setCaption('Wake word detected — listening...');
+        setCaptionSpeaker('system');
+        toggleMicRef.current();
+      },
+      onStatus: (st) => setWakeWordStatus(st),
+    });
+
+    ctrl.start();
+    return () => {
+      ctrl.stop();
+    };
+  }, [wakeActiveSetting, state.config.voiceSettings?.languagePreference]);
 
   const triggerEmergencyStop = useCallback(async () => {
     stopSpeech();
@@ -1138,6 +1370,8 @@ export default function App() {
 
   const coreStatus: CoreStatus = state.emergencyStopped
     ? 'stopped'
+    : coreFlashStatus
+    ? coreFlashStatus
     : isListening
     ? 'listening'
     : isSpeaking
@@ -1204,7 +1438,7 @@ export default function App() {
           onLogout={logout}
           onSendMessage={(txt) => sendMessage(txt, 'android')}
           onToggleMic={() => void toggleMic()}
-          onStopSpeech={stopSpeech}
+          onStopSpeech={() => stopSpeech(true)}
           onEmergencyStop={() => void triggerEmergencyStop()}
           onDecideApproval={decideApproval}
           onOpenReport={(id) => {
@@ -1247,10 +1481,24 @@ export default function App() {
         <nav className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           <button
             type="button"
-            onClick={() => setActiveTab(activeTab === 'history' ? null : 'history')}
+            onClick={() => {
+              setGmailOpen(false);
+              setActiveTab(activeTab === 'history' ? null : 'history');
+            }}
             className={`hud-btn ${activeTab === 'history' ? 'hud-btn-active' : ''}`}
           >
             History
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab(null);
+              setGmailOpen((prev) => !prev);
+            }}
+            className={`hud-btn ${gmailOpen ? 'hud-btn-active' : ''}`}
+          >
+            {gmailToken ? 'Gmail •' : 'Gmail'}
           </button>
 
           <button
@@ -1269,7 +1517,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab(activeTab === 'safety' ? null : 'safety')}
+            onClick={() => {
+              setGmailOpen(false);
+              setActiveTab(activeTab === 'safety' ? null : 'safety');
+            }}
             className={`hud-btn ${activeTab === 'safety' ? 'hud-btn-active' : ''} ${
               pendingCount > 0 ? 'border-amber-400/70 text-amber-200' : ''
             }`}
@@ -1279,7 +1530,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab(activeTab === 'config' ? null : 'config')}
+            onClick={() => {
+              setGmailOpen(false);
+              setActiveTab(activeTab === 'config' ? null : 'config');
+            }}
             className={`hud-btn ${activeTab === 'config' ? 'hud-btn-active' : ''}`}
           >
             Config
@@ -1287,7 +1541,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab(activeTab === 'android' ? null : 'android')}
+            onClick={() => {
+              setGmailOpen(false);
+              setActiveTab(activeTab === 'android' ? null : 'android');
+            }}
             className={`hud-btn ${activeTab === 'android' ? 'hud-btn-active' : ''}`}
           >
             Android
@@ -1370,10 +1627,14 @@ export default function App() {
             mode={coreMode}
             status={coreStatus}
             audioLevel={audioLevel}
+            audioMetricsRef={audioMetricsRef}
+            spectrumBinsRef={spectrumBinsRef}
             onClick={() => {
               if (state.emergencyStopped) return;
               if (isSpeaking) {
-                stopSpeech();
+                if (voiceSettingsRef.current.allowInterrupt) {
+                  stopSpeech(true);
+                }
               } else {
                 void toggleMic();
               }
@@ -1436,6 +1697,7 @@ export default function App() {
         state={state}
         authSession={authSession}
         isSending={isSending}
+        wakeWordStatus={wakeWordStatus}
         onClose={() => setActiveTab(null)}
         onSendMessage={(txt) => sendMessage(txt, 'desktop')}
         onStartResearch={startResearch}
@@ -1459,10 +1721,28 @@ export default function App() {
         onLogout={logout}
         onOpenMobileMode={() => {
           setActiveTab(null);
+          setGmailOpen(false);
           setMobileMode(true);
           const url = new URL(window.location.href);
           url.searchParams.set('mode', 'mobile');
           window.history.replaceState({}, '', url.toString());
+        }}
+      />
+
+      {/* Gmail Workspace Slide-Over Drawer (Live API, Confirm-Before-Send/Delete) */}
+      <GmailPanel
+        open={gmailOpen}
+        gmailUser={gmailUser}
+        gmailToken={gmailToken}
+        isSigningIn={gmailSigningIn}
+        authNotice={gmailAuthNotice}
+        onSignIn={handleGmailSignIn}
+        onSignOut={handleGmailSignOut}
+        onTokenExpired={handleGmailTokenExpired}
+        onClose={() => setGmailOpen(false)}
+        onAskMonday={(prompt) => {
+          setActiveTab('history');
+          void sendMessage(prompt, 'desktop');
         }}
       />
 
@@ -1492,7 +1772,7 @@ export default function App() {
             return next;
           });
         }}
-        onStopSpeech={stopSpeech}
+        onStopSpeech={() => stopSpeech(true)}
         onOpenText={() => {
           if (activeTab) {
             setActiveTab('history');

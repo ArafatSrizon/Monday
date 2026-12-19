@@ -283,8 +283,12 @@ class MondayApiClient(private val hostUrl: String, private val sessionToken: Str
         }
     }
 
-    suspend fun fetchTtsWav(text: String): JSONObject = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("text", text).toString().toRequestBody(jsonType)
+    suspend fun fetchTtsWav(text: String, languagePreference: String = "auto"): JSONObject = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("text", text)
+            .put("languagePreference", languagePreference)
+            .toString()
+            .toRequestBody(jsonType)
         val request = authHeaders(
             Request.Builder().url("$hostUrl/api/tts").post(body)
         ).build()
@@ -367,7 +371,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun MondayCoreOrb(modifier: Modifier = Modifier.size(160.dp), isSpeaking: Boolean = false) {
+fun MondayCoreOrb(
+    modifier: Modifier = Modifier.size(160.dp),
+    isSpeaking: Boolean = false,
+    audioLevel: Float = 0f
+) {
     val transition = rememberInfiniteTransition(label = "core")
     val angle by transition.animateFloat(
         initialValue = 0f,
@@ -375,31 +383,32 @@ fun MondayCoreOrb(modifier: Modifier = Modifier.size(160.dp), isSpeaking: Boolea
         animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing)),
         label = "angle"
     )
+    val clampedLevel = audioLevel.coerceIn(0f, 1f)
     val pulse by transition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = if (isSpeaking) 1.09f else 1.01f,
-        animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
+        initialValue = 0.94f,
+        targetValue = if (isSpeaking) 1.03f + clampedLevel * 0.14f else 1.0f,
+        animationSpec = infiniteRepeatable(tween(if (isSpeaking) 320 else 1400), RepeatMode.Reverse),
         label = "pulse"
     )
 
     Canvas(modifier = modifier) {
         val center = Offset(size.width / 2f, size.height / 2f)
-        val baseRadius = (size.minDimension / 2f) * 0.78f * pulse
+        val baseRadius = (size.minDimension / 2f) * 0.78f * (pulse + clampedLevel * 0.06f)
         val crimson = Color(0xFFFF1F5A)
 
-        drawCircle(color = crimson.copy(alpha = 0.16f), radius = baseRadius * 1.15f, center = center)
-        drawCircle(color = crimson, radius = baseRadius, center = center, style = Stroke(width = 3f))
+        drawCircle(color = crimson.copy(alpha = 0.14f + clampedLevel * 0.22f), radius = baseRadius * 1.15f, center = center)
+        drawCircle(color = crimson, radius = baseRadius, center = center, style = Stroke(width = 3f + clampedLevel * 2f))
         drawArc(
             color = Color.White.copy(alpha = 0.85f),
             startAngle = angle,
-            sweepAngle = 78f,
+            sweepAngle = 78f + clampedLevel * 32f,
             useCenter = false,
             style = Stroke(width = 2.5f, cap = StrokeCap.Round)
         )
         drawArc(
             color = crimson.copy(alpha = 0.7f),
             startAngle = -angle * 1.4f,
-            sweepAngle = 110f,
+            sweepAngle = 110f + clampedLevel * 45f,
             useCenter = false,
             style = Stroke(width = 2f, cap = StrokeCap.Round)
         )
@@ -415,6 +424,8 @@ fun MondayCoreOrb(modifier: Modifier = Modifier.size(160.dp), isSpeaking: Boolea
 import android.app.Activity
 import android.content.Intent
 import android.media.MediaPlayer
+import android.media.PlaybackParams
+import android.media.audiofx.Visualizer
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.util.Base64
@@ -466,23 +477,33 @@ private fun MondayMobileScreen() {
     var status by remember { mutableStateOf(if (token == null) "Ready to pair with host" else "Connecting...") }
     var messages by remember { mutableStateOf(listOf<String>()) }
     var isSpeaking by remember { mutableStateOf(false) }
+    var audioLevel by remember { mutableStateOf(0f) }
+    var languagePref by remember { mutableStateOf("auto") }
+    var speechSpeed by remember { mutableStateOf(1.0f) }
     var activeSocket by remember { mutableStateOf<WebSocket?>(null) }
     var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var activeVisualizer by remember { mutableStateOf<Visualizer?>(null) }
 
     val api = remember(hostUrl, token) { MondayApiClient(hostUrl, token) }
 
     fun stopAudio() {
         runCatching {
+            activeVisualizer?.enabled = false
+            activeVisualizer?.release()
+        }
+        activeVisualizer = null
+        runCatching {
             activePlayer?.stop()
             activePlayer?.release()
         }
         activePlayer = null
+        audioLevel = 0f
         isSpeaking = false
     }
 
     fun playReplyAudio(text: String) {
         scope.launch {
-            val res = api.fetchTtsWav(text)
+            val res = api.fetchTtsWav(text, languagePref)
             val b64 = res.optString("audioBase64")
             if (b64.isNotBlank()) {
                 runCatching {
@@ -494,10 +515,33 @@ private fun MondayMobileScreen() {
                         setDataSource(tmp.absolutePath)
                         setOnCompletionListener {
                             tmp.delete()
-                            isSpeaking = false
+                            stopAudio()
                         }
                         prepare()
+                        runCatching {
+                            playbackParams = PlaybackParams().setSpeed(speechSpeed.coerceIn(0.75f, 1.35f))
+                        }
                         start()
+                    }
+                    // Drive MONDAY Core orb from real PCM waveform RMS when Visualizer is permitted
+                    runCatching {
+                        val viz = Visualizer(player.audioSessionId).apply {
+                            captureSize = Visualizer.getCaptureSizeRange()[0]
+                            setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
+                                override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, rate: Int) {
+                                    if (waveform == null || waveform.isEmpty()) return
+                                    var sum = 0.0
+                                    for (b in waveform) {
+                                        val norm = ((b.toInt() and 0xFF) - 128) / 128.0
+                                        sum += norm * norm
+                                    }
+                                    audioLevel = kotlin.math.sqrt(sum / waveform.size).toFloat().times(2.6f).coerceIn(0f, 1f)
+                                }
+                                override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, rate: Int) {}
+                            }, Visualizer.getMaxCaptureRate() / 2, true, false)
+                            enabled = true
+                        }
+                        activeVisualizer = viz
                     }
                     activePlayer = player
                     isSpeaking = true
@@ -605,7 +649,7 @@ private fun MondayMobileScreen() {
         }
 
         Spacer(Modifier.height(14.dp))
-        MondayCoreOrb(isSpeaking = isSpeaking)
+        MondayCoreOrb(isSpeaking = isSpeaking, audioLevel = audioLevel)
         Spacer(Modifier.height(8.dp))
         Text(status, color = Color(0xFF94A3B8), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
         Spacer(Modifier.height(14.dp))
@@ -669,6 +713,10 @@ private fun MondayMobileScreen() {
                         stopAudio()
                         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(
+                                RecognizerIntent.EXTRA_LANGUAGE,
+                                if (languagePref == "bn-BD") "bn-BD" else "en-US"
+                            )
                             putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to MONDAY")
                         }
                         runCatching { voiceLauncher.launch(intent) }
@@ -676,6 +724,38 @@ private fun MondayMobileScreen() {
                     }
                 ) {
                     Text("Speak", color = Color.White)
+                }
+                OutlinedButton(onClick = {
+                    languagePref = when (languagePref) {
+                        "auto" -> "bn-BD"
+                        "bn-BD" -> "en-US"
+                        else -> "auto"
+                    }
+                }) {
+                    Text(
+                        when (languagePref) {
+                            "bn-BD" -> "BN"
+                            "en-US" -> "EN"
+                            else -> "AUTO"
+                        },
+                        color = Color(0xFFE2E8F0)
+                    )
+                }
+                OutlinedButton(onClick = {
+                    speechSpeed = when {
+                        speechSpeed < 0.98f -> 1.0f
+                        speechSpeed < 1.12f -> 1.15f
+                        else -> 0.9f
+                    }
+                }) {
+                    Text(
+                        when {
+                            speechSpeed < 0.98f -> "0.9x"
+                            speechSpeed < 1.12f -> "1.0x"
+                            else -> "1.15x"
+                        },
+                        color = Color(0xFFE2E8F0)
+                    )
                 }
                 if (isSpeaking) {
                     OutlinedButton(onClick = { stopAudio() }) {

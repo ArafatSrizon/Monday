@@ -15,6 +15,7 @@ import type {
   BriefingReport,
   ChatMessage,
   EpistemicStatus,
+  LanguagePreference,
   MemoryItem,
   MondayAppState,
   MondayConfig,
@@ -24,6 +25,7 @@ import type {
   ResearchProgress,
   SourceCitation,
   SystemTelemetry,
+  VoiceSettings,
   WsEvent,
 } from './shared/types.js';
 import {
@@ -63,6 +65,11 @@ import {
   REFERENCE_VR_REPORT,
 } from './server/defaultData.js';
 import { generateAndroidProjectZip } from './server/androidTemplate.js';
+import {
+  GeminiTtsProvider,
+  MONDAY_VOICE_IDENTITY,
+  synthesizeWithProvider,
+} from './server/voiceEngine.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const STATE_FILE = path.join(DATA_DIR, 'monday-state.json');
@@ -96,6 +103,9 @@ const audioAi = new GoogleGenAI({
   apiVersion: 'v1beta',
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
+
+// Replaceable TTS provider (swap or chain with local Piper/Kokoro/Windows SAPI sidecar in desktop builds).
+const ttsProvider = new GeminiTtsProvider(audioAi);
 
 interface PersistedData {
   config: MondayConfig;
@@ -263,7 +273,15 @@ function loadState(): PersistedData {
       });
 
       return {
-        config: { ...base.config, ...(parsed.config || {}) },
+        config: {
+          ...base.config,
+          ...(parsed.config || {}),
+          voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+          voiceSettings: {
+            ...base.config.voiceSettings!,
+            ...(parsed.config?.voiceSettings || {}),
+          },
+        },
         messages: Array.isArray(parsed.messages) ? parsed.messages : base.messages,
         memories: migratedMemories,
         reports:
@@ -730,11 +748,20 @@ function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[])
     })
     .join('\n');
 
+  const langPref = db.config.voiceSettings?.languagePreference || 'auto';
+  const langGuidance =
+    langPref === 'bn-BD'
+      ? 'Language preference: Bangla (বাংলা). Reply naturally in conversational Bangla with authentic rhythm while keeping common technical English words accurate.'
+      : langPref === 'en-US'
+      ? 'Language preference: English. Reply naturally in fluent conversational English unless the owner explicitly writes in Bangla.'
+      : 'Language capability: You communicate fluently and naturally in English, Bangla (বাংলা), and mixed Bangla-English conversations. Match the language or natural mix the owner uses, keeping English technical terms and names accurate inside Bangla sentences.';
+
   return [
-    `You are MONDAY, a calm, intelligent, articulate personal AI assistant.`,
+    `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`,
     `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
-    `Personality: poised, direct, sharp, slightly dry-witted when the moment fits (like a loyal engineering partner working late), respectful, and willing to challenge flawed assumptions instead of blindly flattering.`,
-    `Keep spoken-friendly responses concise (2 to 4 crisp sentences unless the owner explicitly asks for deep detail). Avoid generic filler like "As an AI assistant" or excessive bullet clutter.`,
+    `Personality: poised, gentle yet strong, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
+    `Speech & delivery: Write for natural spoken conversation—smooth phrasing, natural pauses, crisp sentence endings, 2 to 4 sentences unless asked for deep detail. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or overly cheerful clichés.`,
+    langGuidance,
     `Epistemic discipline: Treat unverified or user-reported memories carefully. Never invent statistics, citations, or confidence scores.`,
     `Safety boundaries are non-negotiable:`,
     `- Level 0 (Observe): Read host telemetry and authorized folders.`,
@@ -893,6 +920,40 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
     db.config.personalityNote = body.personalityNote.trim().slice(0, 400);
   }
 
+  if (body.voiceSettings && typeof body.voiceSettings === 'object') {
+    const cur: VoiceSettings = db.config.voiceSettings || { ...DEFAULT_CONFIG.voiceSettings! };
+    const patch = body.voiceSettings as Partial<VoiceSettings>;
+    const allowedLangs: LanguagePreference[] = ['auto', 'en-US', 'bn-BD', 'mixed'];
+    db.config.voiceSettings = {
+      speed:
+        typeof patch.speed === 'number' && Number.isFinite(patch.speed)
+          ? Number(Math.max(0.75, Math.min(1.35, patch.speed)).toFixed(2))
+          : cur.speed,
+      volume:
+        typeof patch.volume === 'number' && Number.isFinite(patch.volume)
+          ? Number(Math.max(0, Math.min(1, patch.volume)).toFixed(2))
+          : cur.volume,
+      languagePreference:
+        patch.languagePreference && allowedLangs.includes(patch.languagePreference)
+          ? patch.languagePreference
+          : cur.languagePreference,
+      wakeWordEnabled:
+        typeof patch.wakeWordEnabled === 'boolean' ? patch.wakeWordEnabled : cur.wakeWordEnabled,
+      allowInterrupt:
+        typeof patch.allowInterrupt === 'boolean' ? patch.allowInterrupt : cur.allowInterrupt,
+      listeningMode:
+        patch.listeningMode === 'wake-word' || patch.listeningMode === 'push-to-talk'
+          ? patch.listeningMode
+          : cur.listeningMode,
+      preferredMicId:
+        typeof patch.preferredMicId === 'string' ? patch.preferredMicId.slice(0, 128) : cur.preferredMicId,
+      preferredSpeakerId:
+        typeof patch.preferredSpeakerId === 'string'
+          ? patch.preferredSpeakerId.slice(0, 128)
+          : cur.preferredSpeakerId,
+    };
+  }
+
   saveState();
   broadcast({ type: 'config:updated', payload: db.config });
   appendLog({
@@ -900,7 +961,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
     target: 'host-config',
     level: 1,
     approvalStatus: 'auto',
-    result: `Owner=${db.config.ownerName}, Voice=${db.config.voice}, TTS=${db.config.ttsEnabled}`,
+    result: `Owner=${db.config.ownerName}, TTS=${db.config.ttsEnabled}, Lang=${db.config.voiceSettings?.languagePreference || 'auto'}, Speed=${db.config.voiceSettings?.speed ?? 1}`,
     source: deriveSource(req.authSession),
   });
   res.json({ config: db.config });
@@ -2399,41 +2460,24 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
 
   try {
     const t0 = Date.now();
-    console.log(`[MONDAY TTS] voice=${db.config.voice || 'Kore'} chars=${text.length}`);
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: 'Calm, poised, intelligent, articulate personal assistant with subtle dry warmth',
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: 'en-US',
-            voice: db.config.voice || 'Kore',
-          },
-        ],
-      },
-      store: false,
+    const reqLang = req.body?.languagePreference;
+    const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
+    const langPref =
+      typeof reqLang === 'string' && validLangs.has(reqLang)
+        ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
+        : db.config.voiceSettings?.languagePreference || 'auto';
+    const result = await synthesizeWithProvider(ttsProvider, text, langPref);
+    console.log(
+      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
+    );
+    res.json({
+      audioBase64: result.audioBase64,
+      mimeType: result.mimeType,
+      emotion: result.plan.emotion,
+      language: result.plan.language,
+      languageMode: result.plan.languageMode,
+      provider: result.plan.providerName,
     });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      console.error('[MONDAY TTS] ERROR: empty output_audio');
-      res.status(502).json({ error: 'TTS model returned no audio payload.' });
-      return;
-    }
-    console.log(`[MONDAY TTS] OK in ${Date.now() - t0}ms mime=${audio.mime_type || 'audio/wav'} b64len=${audio.data.length}`);
-    res.json({ audioBase64: audio.data, mimeType: audio.mime_type || 'audio/wav' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'TTS generation failed.';
     console.error('[MONDAY TTS] ERROR:', msg);
