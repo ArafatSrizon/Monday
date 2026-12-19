@@ -50,6 +50,7 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   speed: 1.0,
   volume: 0.92,
   languagePreference: 'auto',
+  gender: 'female',
   wakeWordEnabled: false,
   allowInterrupt: true,
   listeningMode: 'push-to-talk',
@@ -594,15 +595,31 @@ export default function App() {
     [apiFetch, showError, stopSpeech]
   );
 
-  // Check host auth status on boot (no stored tokens read from localStorage)
+  // Check host auth status on boot and automatically open a direct owner session when passcode login is disabled
   const refreshAuthStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/auth/status');
       const data = (await res.json()) as AuthStatusResponse;
       setNeedsBootstrap(Boolean(data.needsBootstrap));
       setUsingEnvPasscode(Boolean(data.usingEnvPasscode));
+
+      const isMobileQuery =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('mode') === 'mobile';
+      if (!isMobileQuery && !data.needsBootstrap && !data.usingEnvPasscode && !authTokenRef.current) {
+        const openRes = await fetch('/api/auth/open', { method: 'POST' });
+        if (openRes.ok) {
+          const openData = (await openRes.json()) as { token?: string; session?: AuthSessionInfo };
+          if (openData.token && openData.session) {
+            authTokenRef.current = openData.token;
+            setAuthGateNotice(null);
+            setSessionToken(openData.token);
+            setAuthSession(openData.session);
+          }
+        }
+      }
     } catch {
-      // Keep sign-in gate visible if unreachable
+      // Allow retry if host is still booting
     } finally {
       setAuthChecking(false);
     }
@@ -1420,34 +1437,39 @@ export default function App() {
     ? 'frontal'
     : 'tilted';
 
-  // ==================== AUTH GATE (Desktop Mode) ====================
+  // ==================== SESSION BOOT / OPTIONAL AUTH GATE ====================
   if (!mobileMode && !sessionToken) {
-    if (authChecking) {
+    if (needsBootstrap || usingEnvPasscode) {
       return (
-        <div className="min-h-screen w-screen bg-[#030306] text-slate-400 flex items-center justify-center font-mono text-[11px] uppercase tracking-[0.16em]">
-          Checking host session...
-        </div>
+        <AuthGate
+          needsBootstrap={needsBootstrap}
+          usingEnvPasscode={usingEnvPasscode}
+          notice={authGateNotice}
+          onAuthenticated={(token, session) => {
+            authTokenRef.current = token;
+            setAuthGateNotice(null);
+            setSessionToken(token);
+            setAuthSession(session);
+            setNeedsBootstrap(false);
+          }}
+          onSwitchToMobilePairing={() => {
+            setMobileMode(true);
+            const url = new URL(window.location.href);
+            url.searchParams.set('mode', 'mobile');
+            window.history.replaceState({}, '', url.toString());
+          }}
+        />
       );
     }
     return (
-      <AuthGate
-        needsBootstrap={needsBootstrap}
-        usingEnvPasscode={usingEnvPasscode}
-        notice={authGateNotice}
-        onAuthenticated={(token, session) => {
-          authTokenRef.current = token;
-          setAuthGateNotice(null);
-          setSessionToken(token);
-          setAuthSession(session);
-          setNeedsBootstrap(false);
-        }}
-        onSwitchToMobilePairing={() => {
-          setMobileMode(true);
-          const url = new URL(window.location.href);
-          url.searchParams.set('mode', 'mobile');
-          window.history.replaceState({}, '', url.toString());
-        }}
-      />
+      <div className="min-h-screen w-screen bg-[#030306] text-slate-400 flex flex-col items-center justify-center gap-4 font-mono text-[11px] uppercase tracking-[0.16em]">
+        <span>{authChecking ? 'Initializing MONDAY...' : 'Connecting to MONDAY host...'}</span>
+        {!authChecking && (
+          <button type="button" onClick={() => void refreshAuthStatus()} className="hud-btn">
+            Retry
+          </button>
+        )}
+      </div>
     );
   }
 

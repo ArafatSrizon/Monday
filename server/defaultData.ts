@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG: MondayConfig = {
     speed: 1.0,
     volume: 0.92,
     languagePreference: 'auto',
+    gender: 'female',
     wakeWordEnabled: false,
     allowInterrupt: true,
     listeningMode: 'push-to-talk',

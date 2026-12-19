@@ -30,6 +30,7 @@ import type {
   MondayAppState,
   MondayConfig,
   PermissionSettings,
+  VoiceGender,
   VoiceSettings,
 } from '../../shared/types';
 import { isLocalWakeWordSupported, listAudioDevices, type AudioDeviceLists } from '../lib/localWakeWord';
@@ -78,6 +79,7 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   speed: 1.0,
   volume: 0.92,
   languagePreference: 'auto',
+  gender: 'female',
   wakeWordEnabled: false,
   allowInterrupt: true,
   listeningMode: 'push-to-talk',
@@ -730,7 +732,9 @@ export function DesktopPanels(props: DesktopPanelsProps) {
 
               <div className="border border-slate-800/90 bg-[#070b14] p-3 space-y-1">
                 <p className="text-[12px] text-slate-100 font-medium">
-                  Soft, warm, composed feminine voice
+                  {(voiceSettings.gender || 'female') === 'male'
+                    ? 'Calm, warm, composed masculine voice'
+                    : 'Soft, warm, composed feminine voice'}
                 </p>
                 <p className="text-[11px] text-slate-400 leading-snug">
                   Consistent delivery across 9 contexts (normal, technical, question, instruction, amused, concerned, serious, encouraging, urgent) with English, Bangla, and mixed-script pacing.
@@ -746,6 +750,35 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                 >
                   {state.config.ttsEnabled ? 'On' : 'Off'}
                 </button>
+              </div>
+
+              {/* Voice Gender Preference Toggle */}
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] text-slate-200">Voice Gender</span>
+                <div className="flex gap-1" role="group" aria-label="Voice gender preference">
+                  {(['female', 'male'] as VoiceGender[]).map((genderOpt) => {
+                    const active = (voiceSettings.gender || 'female') === genderOpt;
+                    return (
+                      <button
+                        key={genderOpt}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          void props.onUpdateConfig({
+                            voice: genderOpt === 'male' ? 'Charon' : 'Kore',
+                            voiceSettings: {
+                              ...voiceSettings,
+                              gender: genderOpt,
+                            },
+                          })
+                        }
+                        className={`hud-btn text-[10px] ${active ? 'hud-btn-active' : 'opacity-70'}`}
+                      >
+                        {genderOpt === 'female' ? 'Female' : 'Male'}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Language Preference */}

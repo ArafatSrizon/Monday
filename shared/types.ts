@@ -182,6 +182,8 @@ export interface SystemTelemetry {
 
 export type LanguagePreference = 'auto' | 'en-US' | 'bn-BD' | 'mixed';
 
+export type VoiceGender = 'female' | 'male';
+
 export type ListeningMode = 'push-to-talk' | 'wake-word';
 
 export type EmotionContext =
@@ -199,6 +201,7 @@ export interface VoiceSettings {
   speed: number; // 0.75 to 1.35
   volume: number; // 0.0 to 1.0
   languagePreference: LanguagePreference;
+  gender?: VoiceGender;
   wakeWordEnabled: boolean;
   allowInterrupt: boolean;
   listeningMode: ListeningMode;

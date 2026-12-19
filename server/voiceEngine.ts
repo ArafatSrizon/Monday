@@ -1,5 +1,5 @@
 import type { GoogleGenAI } from '@google/genai';
-import type { EmotionContext, LanguagePreference } from '../shared/types.js';
+import type { EmotionContext, LanguagePreference, VoiceGender } from '../shared/types.js';
 
 export interface SpeechSegment {
   text: string;
@@ -7,7 +7,8 @@ export interface SpeechSegment {
 }
 
 export interface VoiceSynthesisPlan {
-  voice: 'Kore';
+  voice: 'Kore' | 'Charon';
+  gender: VoiceGender;
   language: 'en-US' | 'bn-BD';
   languageMode: 'en-US' | 'bn-BD' | 'mixed';
   emotion: EmotionContext;
@@ -38,6 +39,23 @@ export const MONDAY_VOICE_IDENTITY = {
   label: 'MONDAY Core Voice (Original Feminine Identity)',
   baselineStyle:
     'Warm, soft, calming, soothing, elegant and confident feminine voice with subtle natural warmth, smooth sentence endings, realistic gentle pacing and breaths, never robotic, never rushed, never overly cheerful or theatrical.',
+};
+
+export const MONDAY_VOICE_PROFILES: Record<
+  VoiceGender,
+  { voice: 'Kore' | 'Charon'; label: string; baselineStyle: string }
+> = {
+  female: {
+    voice: 'Kore',
+    label: 'MONDAY Core Voice (Female)',
+    baselineStyle: MONDAY_VOICE_IDENTITY.baselineStyle,
+  },
+  male: {
+    voice: 'Charon',
+    label: 'MONDAY Core Voice (Male)',
+    baselineStyle:
+      'Calm, warm, reassuring, grounded and confident masculine voice with smooth sentence endings, realistic natural pacing and breaths, articulate and composed, never robotic, never rushed, never overly theatrical.',
+  },
 };
 
 const EMOTION_DIRECTIONS: Record<EmotionContext, string> = {
@@ -138,10 +156,12 @@ export function inferEmotionContext(text: string): EmotionContext {
 export function buildVoiceSynthesisPlan(
   text: string,
   preference: LanguagePreference = 'auto',
-  providerName = 'gemini-3.8-flash-lite-tts'
+  providerName = 'gemini-3.8-flash-lite-tts',
+  gender: VoiceGender = 'female'
 ): VoiceSynthesisPlan {
   const { primaryLanguage, languageMode, segments } = detectLanguageProfile(text, preference);
   const emotion = inferEmotionContext(text);
+  const profile = MONDAY_VOICE_PROFILES[gender] || MONDAY_VOICE_PROFILES.female;
 
   const languageNote =
     languageMode === 'bn-BD'
@@ -150,10 +170,11 @@ export function buildVoiceSynthesisPlan(
       ? 'Speak natural code-switched Bangla and English smoothly, preserving accurate English pronunciation for technical terms and names inside Bangla sentences.'
       : 'Speak fluent, natural conversational English with authentic cadence and smooth phrasing.';
 
-  const style = `${MONDAY_VOICE_IDENTITY.baselineStyle} ${EMOTION_DIRECTIONS[emotion]} ${languageNote}`;
+  const style = `${profile.baselineStyle} ${EMOTION_DIRECTIONS[emotion]} ${languageNote}`;
 
   return {
-    voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+    voice: profile.voice,
+    gender,
     language: primaryLanguage,
     languageMode,
     emotion,
@@ -210,9 +231,10 @@ export class GeminiTtsProvider implements TtsProvider {
 export async function synthesizeWithProvider(
   provider: TtsProvider,
   text: string,
-  preference: LanguagePreference = 'auto'
+  preference: LanguagePreference = 'auto',
+  gender: VoiceGender = 'female'
 ): Promise<TtsSynthesisResult> {
-  const plan = buildVoiceSynthesisPlan(text, preference, provider.id);
+  const plan = buildVoiceSynthesisPlan(text, preference, provider.id, gender);
   const audio = await provider.synthesize(text, plan);
   return {
     audioBase64: audio.audioBase64,

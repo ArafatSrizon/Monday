@@ -1,10 +1,10 @@
 // server.ts
 import "dotenv/config";
-import crypto3 from "crypto";
-import fs2 from "fs";
+import crypto4 from "crypto";
+import fs3 from "fs";
 import http from "http";
 import os from "os";
-import path2 from "path";
+import path3 from "path";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI } from "@google/genai";
@@ -481,6 +481,7 @@ var DEFAULT_CONFIG = {
     speed: 1,
     volume: 0.92,
     languagePreference: "auto",
+    gender: "female",
     wakeWordEnabled: false,
     allowInterrupt: true,
     listeningMode: "push-to-talk",
@@ -1524,11 +1525,250 @@ private fun MondayMobileScreen() {
   return zip.generateAsync({ type: "nodebuffer" });
 }
 
+// server/transferPackage.ts
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+import JSZip2 from "jszip";
+var ROOT_FILES = [
+  ".env.example",
+  ".gitignore",
+  "bun.lock",
+  "index.html",
+  "metadata.json",
+  "package.json",
+  "server.ts",
+  "tsconfig.json",
+  "vite.config.ts"
+];
+var INCLUDE_DIRS = [
+  "desktop",
+  "server",
+  "shared",
+  "src"
+];
+var FORBIDDEN_PATTERNS = [
+  /(^|\/)\.env($|\.(?!example$))/i,
+  /(^|\/)firebase-applet-config\.json$/i,
+  /(^|\/)data(\/|$)/i,
+  /(^|\/)node_modules(\/|$)/i,
+  /(^|\/)dist(-server)?(\/|$)/i,
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.aistudio(\/|$)/i,
+  /\.(log|pem|key|p12|pfx|keystore|sqlite|sqlite3|db)$/i,
+  /credentials/i,
+  /service[-_]?account/i
+];
+function isForbidden(relPosix) {
+  return FORBIDDEN_PATTERNS.some((re) => re.test(relPosix));
+}
+function sha256Hex(buf) {
+  return crypto3.createHash("sha256").update(buf).digest("hex");
+}
+function walkDirSafe(baseDir, currentDir, out) {
+  if (!fs2.existsSync(currentDir)) return;
+  for (const entry of fs2.readdirSync(currentDir, { withFileTypes: true })) {
+    const abs = path2.join(currentDir, entry.name);
+    const relPosix = path2.relative(baseDir, abs).split(path2.sep).join("/");
+    if (isForbidden(relPosix)) continue;
+    if (entry.isDirectory()) {
+      walkDirSafe(baseDir, abs, out);
+    } else if (entry.isFile()) {
+      out.push(relPosix);
+    }
+  }
+}
+var TRANSFER_MANIFEST_MD = `# MONDAY Safe Transfer Manifest
+
+Generated for incremental transfer into an existing \`F:\\MONDAY\` repository.
+**Do NOT overwrite or delete existing \`data/\`, \`.env\`, credentials, or personal files.**
+
+## Added Files
+- \`server/voiceEngine.ts\` \u2014 Modular Voice Core (\`TtsProvider\` interface, \`Kore\` baseline original feminine voice identity, 9-context emotional delivery, English / Bangla / mixed-script detection & segmentation)
+- \`server/auth.ts\` \u2014 Scrypt owner password hashing, memory-only session token helpers, role/device isolation
+- \`server/safety.ts\` \u2014 Windows-safe \`realpathSync\` file confinement, Level 0\u20133 permission evaluator, cross-platform allowlist commands, SHA-256 tamper-evident audit hash chain
+- \`server/androidTemplate.ts\` \u2014 Generator for native Kotlin + Jetpack Compose Android companion archive (updated with \`EncryptedSharedPreferences\`, first-frame WS auth, language/speed/interrupt controls, and PCM waveform orb reactivity)
+- \`server/transferPackage.ts\` \u2014 Secret-free transfer packager with hard denylist and SHA-256 manifest generation
+- \`src/lib/audioAnalyzer.ts\` \u2014 Real Web Audio API \`AnalyserNode\` extractor (RMS, peak, bass/mid/treble, spectral centroid, radial FFT bins)
+- \`src/lib/localWakeWord.ts\` \u2014 Privacy-first local browser wake-word ("MONDAY") controller (cooldown debounce, mute/speaking pause, zero server/cloud streaming) and audio device enumerator
+- \`src/lib/gmailAuth.ts\` \u2014 Client-side Firebase Google OAuth with all 14 Gmail scopes (in-memory token only)
+- \`src/lib/gmailApi.ts\` \u2014 Live Gmail REST API v1 client (DOM-stripped safe rendering, CRLF header guards, typed 401 handling)
+- \`src/components/AuthGate.tsx\` \u2014 First-run owner setup / sign-in gate with calm session-expiration notice banner
+- \`src/components/GmailPanel.tsx\` \u2014 Live Gmail slide-over drawer with explicit confirmation modals before Send / Trash / Delete Permanently
+- \`desktop/package.json\` \u2014 Standalone Electron Windows 11 Pro host manifest (root \`package.json\` remains free of Electron deps)
+- \`desktop/main.js\` \u2014 Single-instance desktop window, system tray, minimize-to-tray background mode, Windows startup toggle, local host lifecycle
+- \`desktop/preload.js\` \u2014 Minimal read-only \`contextBridge\`
+- \`desktop/README_WINDOWS_BUILD.md\` \u2014 Windows 11 Pro build & offline \`TtsProvider\` notes
+- \`android-export/monday-android-companion.zip\` \u2014 Pre-generated native Kotlin + Jetpack Compose Android companion source archive
+
+## Modified Files
+- \`shared/types.ts\` \u2014 Added \`LanguagePreference\`, \`ListeningMode\`, \`EmotionContext\`, \`VoiceSettings\`, \`AudioMetrics\`, epistemic memory fields, and auth/session types
+- \`server/defaultData.ts\` \u2014 Added default \`voiceSettings\` while keeping existing schemas backward-compatible
+- \`server.ts\` \u2014 Hardened auth/RBAC/first-frame WS, silent close (code 4000) on token rotation, \`Voice Core\` routing on \`POST /api/tts\` (with optional per-request \`languagePreference\`), automatic free-tier fallback (\`gemini-helium\` -> \`gemini-3.5-flash-lite\`) with cooldown tracking, and owner-only \`GET /api/project/export\`
+- \`src/components/MondayCore.tsx\` \u2014 Exact approved visual identity preserved; rings, halo, glow, radial FFT tick ring, and particles now driven by live Web Audio API \`AudioMetrics\` with \`interrupted\` and \`error\` states
+- \`src/components/DesktopPanels.tsx\` \u2014 Config drawer upgraded to single-identity Voice Core controls (language, speed, volume, mic/speaker selection, listening mode, local wake-word, interruption); Android tab includes safe transfer archive download
+- \`src/App.tsx\` \u2014 Replaced synthetic speaking envelope with persistent \`HTMLAudioElement\` -> \`MediaElementAudioSourceNode\` -> \`AnalyserNode\`, wired Voice Core & local wake-word, added Gmail drawer, separated auth notices from \`[MONDAY Voice Error]\`, and guarded stale WebSocket handlers by socket identity
+- \`package.json\` / \`bun.lock\` \u2014 Updated dependency manifest and lockfile (includes \`firebase\`, \`jszip\`, \`ws\`)
+- \`.env.example\` \u2014 Added optional \`MONDAY_OWNER_PASSCODE=\` placeholder (no secrets)
+
+## Deleted Files
+- None (no existing files, data, or features were removed)
+
+## Explicitly Excluded (Security & Data Preservation)
+- \`.env\` and any \`.env.*\` files (except \`.env.example\`)
+- \`firebase-applet-config.json\` (owner-specific Firebase/OAuth web config \u2014 keep your existing file in \`F:\\MONDAY\`)
+- \`data/\` (all existing user state, owner hash, sessions, memories, conversations, reports, activity logs, backups)
+- \`node_modules/\`, \`dist/\`, \`dist-server/\`, \`.git/\`, \`.aistudio/\`
+- \`*.log\`, \`*.pem\`, \`*.key\`, \`*.sqlite*\`, credentials, and private/personal files
+
+## Build Honesty Notice
+- Windows \`.exe\` installers and Android \`.apk\` binaries were **NOT** compiled in this Linux web sandbox.
+- Build and hardware-test both natively on your Windows 11 Pro PC / Android Studio using the included instructions.
+`;
+var DEPLOYMENT_INSTRUCTIONS_MD = `# Safe Deployment Instructions for \`F:\\MONDAY\` (Windows 11 Pro)
+
+> **CRITICAL:** Do NOT delete or overwrite \`F:\\MONDAY\\data\\\`, \`F:\\MONDAY\\.env\`, \`F:\\MONDAY\\firebase-applet-config.json\`, or any personal/user files.
+
+## Step 1 \u2014 Back Up Existing \`F:\\MONDAY\` First (PowerShell)
+\`\`\`powershell
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$backupDir = "F:\\MONDAY_BACKUP_$stamp"
+Copy-Item -Path "F:\\MONDAY" -Destination $backupDir -Recurse -Force
+Write-Host "Backup saved to $backupDir"
+\`\`\`
+
+## Step 2 \u2014 Verify Archive SHA-256 Checksum
+Compare the output below against the SHA-256 shown when downloading the archive:
+\`\`\`powershell
+Get-FileHash -Path ".\\monday-safe-transfer.zip" -Algorithm SHA256
+\`\`\`
+
+## Step 3 \u2014 Extract to a Staging Folder & Merge Safely (Preserving User Data)
+\`\`\`powershell
+$stage = "F:\\MONDAY_STAGE"
+Expand-Archive -Path ".\\monday-safe-transfer.zip" -DestinationPath $stage -Force
+
+# Verify inner file checksums
+Get-Content "$stage\\SHA256SUMS.txt" | ForEach-Object {
+  $parts = $_ -split "  ", 2
+  $expected = $parts[0]
+  $rel = $parts[1] -replace "/", "\\"
+  $actual = (Get-FileHash "$stage\\$rel" -Algorithm SHA256).Hash.ToLower()
+  if ($actual -ne $expected) { throw "Checksum mismatch: $rel" }
+}
+Write-Host "All inner SHA-256 checksums verified."
+
+# Copy code directories ONLY \u2014 never touch data\\, .env, or firebase-applet-config.json
+robocopy "$stage\\server"  "F:\\MONDAY\\server"  /E /XO
+robocopy "$stage\\shared"  "F:\\MONDAY\\shared"  /E /XO
+robocopy "$stage\\src"     "F:\\MONDAY\\src"     /E /XO
+robocopy "$stage\\desktop" "F:\\MONDAY\\desktop" /E /XO
+
+# Copy updated root source/manifests (NOT .env, NOT firebase-applet-config.json, NOT data\\)
+foreach ($f in @("server.ts","package.json","bun.lock","tsconfig.json","vite.config.ts","index.html","metadata.json",".gitignore",".env.example")) {
+  if (Test-Path "$stage\\$f") { Copy-Item "$stage\\$f" "F:\\MONDAY\\$f" -Force }
+}
+\`\`\`
+
+## Step 4 \u2014 Preserve Secrets & Local Config
+1. Keep your existing \`F:\\MONDAY\\.env\` (ensure \`GEMINI_API_KEY\` is set locally; never commit it).
+2. Keep or create your own \`F:\\MONDAY\\firebase-applet-config.json\` (required if you use the Gmail drawer; excluded from this transfer zip so no project config/keys are bundled).
+3. Keep your existing \`F:\\MONDAY\\data\\\` directory intact. New fields (\`config.voiceSettings\`, memory epistemic fields) migrate backward-compatibly in \`server.ts\` on startup without resetting user data.
+
+## Step 5 \u2014 Install Dependencies & Verify Build
+\`\`\`powershell
+cd F:\\MONDAY
+npm install
+npm run lint
+npm run build
+\`\`\`
+
+## Step 6 \u2014 Run Standalone Windows Desktop Host (Optional)
+Windows \`.exe\` installers are **NOT** pre-built in this archive. To run or build on Windows 11 Pro:
+\`\`\`powershell
+cd F:\\MONDAY\\desktop
+npm install
+npm start          # launches standalone window + tray icon
+npm run dist:win   # optional NSIS installer & portable .exe in desktop\\dist\\
+\`\`\`
+
+## Step 7 \u2014 Build Android Companion APK (Optional)
+Android \`.apk\` binaries are **NOT** pre-built in this archive.
+1. Unzip \`$stage\\android-export\\monday-android-companion.zip\`.
+2. Open the extracted folder in Android Studio.
+3. Run \`./gradlew assembleDebug\` (or **Build -> Build APK(s)**) and install onto your phone.
+
+## Step 8 \u2014 Local Offline TTS (Optional, Zero-Cost)
+To run voice synthesis completely offline on Windows 11 Pro, implement a local provider conforming to \`TtsProvider\` in \`server/voiceEngine.ts\` (e.g., Piper, Kokoro, or Windows SAPI) and benchmark English/Bangla pronunciation on your hardware.
+`;
+async function generateSafeTransferPackage(repoRoot, hostUrl) {
+  const zip = new JSZip2();
+  const relFiles = /* @__PURE__ */ new Set();
+  for (const f of ROOT_FILES) {
+    const abs = path2.join(repoRoot, f);
+    if (!isForbidden(f) && fs2.existsSync(abs) && fs2.statSync(abs).isFile()) {
+      relFiles.add(f);
+    }
+  }
+  for (const dir of INCLUDE_DIRS) {
+    const found = [];
+    walkDirSafe(repoRoot, path2.join(repoRoot, dir), found);
+    for (const rel of found) {
+      relFiles.add(rel);
+    }
+  }
+  const checksumLines = [];
+  const sortedFiles = Array.from(relFiles).sort();
+  for (const rel of sortedFiles) {
+    const buf = fs2.readFileSync(path2.join(repoRoot, rel));
+    zip.file(rel, buf);
+    checksumLines.push(`${sha256Hex(buf)}  ${rel}`);
+  }
+  const androidZipBuf = await generateAndroidProjectZip(hostUrl);
+  const androidRel = "android-export/monday-android-companion.zip";
+  zip.file(androidRel, androidZipBuf);
+  checksumLines.push(`${sha256Hex(androidZipBuf)}  ${androidRel}`);
+  const manifestBuf = Buffer.from(TRANSFER_MANIFEST_MD, "utf-8");
+  zip.file("TRANSFER_MANIFEST.md", manifestBuf);
+  checksumLines.push(`${sha256Hex(manifestBuf)}  TRANSFER_MANIFEST.md`);
+  const deployBuf = Buffer.from(DEPLOYMENT_INSTRUCTIONS_MD, "utf-8");
+  zip.file("DEPLOYMENT_WINDOWS_F_MONDAY.md", deployBuf);
+  checksumLines.push(`${sha256Hex(deployBuf)}  DEPLOYMENT_WINDOWS_F_MONDAY.md`);
+  checksumLines.sort((a, b) => a.slice(66).localeCompare(b.slice(66)));
+  zip.file("SHA256SUMS.txt", checksumLines.join("\n") + "\n");
+  const buffer = await zip.generateAsync({
+    type: "nodebuffer",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 }
+  });
+  const sha256 = sha256Hex(buffer);
+  const filename = "monday-safe-transfer.zip";
+  return {
+    buffer,
+    filename,
+    sha256,
+    fileCount: checksumLines.length + 1,
+    sizeBytes: buffer.length
+  };
+}
+
 // server/voiceEngine.ts
 var MONDAY_VOICE_IDENTITY = {
   baseGeminiVoice: "Kore",
   label: "MONDAY Core Voice (Original Feminine Identity)",
   baselineStyle: "Warm, soft, calming, soothing, elegant and confident feminine voice with subtle natural warmth, smooth sentence endings, realistic gentle pacing and breaths, never robotic, never rushed, never overly cheerful or theatrical."
+};
+var MONDAY_VOICE_PROFILES = {
+  female: {
+    voice: "Kore",
+    label: "MONDAY Core Voice (Female)",
+    baselineStyle: MONDAY_VOICE_IDENTITY.baselineStyle
+  },
+  male: {
+    voice: "Charon",
+    label: "MONDAY Core Voice (Male)",
+    baselineStyle: "Calm, warm, reassuring, grounded and confident masculine voice with smooth sentence endings, realistic natural pacing and breaths, articulate and composed, never robotic, never rushed, never overly theatrical."
+  }
 };
 var EMOTION_DIRECTIONS = {
   normal: "Warm, relaxed, composed conversational presence.",
@@ -1608,13 +1848,15 @@ function inferEmotionContext(text) {
   }
   return "normal";
 }
-function buildVoiceSynthesisPlan(text, preference = "auto", providerName = "gemini-3.8-flash-lite-tts") {
+function buildVoiceSynthesisPlan(text, preference = "auto", providerName = "gemini-3.8-flash-lite-tts", gender = "female") {
   const { primaryLanguage, languageMode, segments } = detectLanguageProfile(text, preference);
   const emotion = inferEmotionContext(text);
+  const profile = MONDAY_VOICE_PROFILES[gender] || MONDAY_VOICE_PROFILES.female;
   const languageNote = languageMode === "bn-BD" ? "Speak fluent, natural conversational Bangla with authentic rhythm and gentle intonation." : languageMode === "mixed" ? "Speak natural code-switched Bangla and English smoothly, preserving accurate English pronunciation for technical terms and names inside Bangla sentences." : "Speak fluent, natural conversational English with authentic cadence and smooth phrasing.";
-  const style = `${MONDAY_VOICE_IDENTITY.baselineStyle} ${EMOTION_DIRECTIONS[emotion]} ${languageNote}`;
+  const style = `${profile.baselineStyle} ${EMOTION_DIRECTIONS[emotion]} ${languageNote}`;
   return {
-    voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+    voice: profile.voice,
+    gender,
     language: primaryLanguage,
     languageMode,
     emotion,
@@ -1665,8 +1907,8 @@ var GeminiTtsProvider = class {
     };
   }
 };
-async function synthesizeWithProvider(provider, text, preference = "auto") {
-  const plan = buildVoiceSynthesisPlan(text, preference, provider.id);
+async function synthesizeWithProvider(provider, text, preference = "auto", gender = "female") {
+  const plan = buildVoiceSynthesisPlan(text, preference, provider.id, gender);
   const audio = await provider.synthesize(text, plan);
   return {
     audioBase64: audio.audioBase64,
@@ -1677,7 +1919,7 @@ async function synthesizeWithProvider(provider, text, preference = "auto") {
 
 // server.ts
 var PORT = Number(process.env.PORT || 3e3);
-var STATE_FILE = path2.join(DATA_DIR, "monday-state.json");
+var STATE_FILE = path3.join(DATA_DIR, "monday-state.json");
 var APPROVAL_TTL_MS = 15 * 60 * 1e3;
 var PAIRING_TTL_MS = 3 * 60 * 1e3;
 var MAX_PAIR_ATTEMPTS = 5;
@@ -1699,6 +1941,62 @@ var audioAi = new GoogleGenAI({
   httpOptions: { headers: { "User-Agent": "aistudio-build" } }
 });
 var ttsProvider = new GeminiTtsProvider(audioAi);
+var TEXT_MODEL_CHAIN = ["gemini-helium", "gemini-3.5-flash-lite"];
+var modelCooldownUntil = {};
+function isQuotaOrOverloadError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(429|503)\b|quota|rate limit|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(msg);
+}
+function recordModelCooldown(model, err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isDailyLimit = /per day|daily|limit:\s*20|retry in \d+h/i.test(msg);
+  const durationMs = isDailyLimit ? 30 * 60 * 1e3 : 2 * 60 * 1e3;
+  modelCooldownUntil[model] = Date.now() + durationMs;
+}
+async function createTextInteractionWithFallback(params) {
+  const now = Date.now();
+  const ordered = [
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) <= now),
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) > now)
+  ];
+  let lastErr = new Error("No Gemini text model available.");
+  for (const model of ordered) {
+    try {
+      const reqPayload = {
+        model,
+        input: params.input,
+        stream: false,
+        store: false
+      };
+      if (params.system_instruction) {
+        reqPayload.system_instruction = params.system_instruction;
+      }
+      if (params.tools && params.tools.length > 0) {
+        reqPayload.tools = params.tools;
+      }
+      if (params.response_format) {
+        reqPayload.response_format = params.response_format;
+      }
+      if (model === "gemini-helium" && params.heliumThinkingLevel) {
+        reqPayload.generation_config = { thinking_level: params.heliumThinkingLevel };
+      }
+      const interaction = await ai.interactions.create(
+        reqPayload
+      );
+      return { interaction, model };
+    } catch (err) {
+      lastErr = err;
+      if (isQuotaOrOverloadError(err)) {
+        recordModelCooldown(model, err);
+        const shortMsg = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+        console.warn(`[MONDAY AI] Model ${model} hit quota/load limit (${shortMsg}); trying fallback.`);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
 ensureWorkspaceDirs();
 var lastCpuTimes = os.cpus().map((c) => ({ ...c.times }));
 function sampleCpuLoadPct() {
@@ -1743,7 +2041,7 @@ function migrateLegacyMemory(raw) {
   const epistemicStatus = raw.epistemicStatus && VALID_EPISTEMIC.has(raw.epistemicStatus) ? raw.epistemicStatus : "unverified";
   const confidence = typeof raw.confidence === "number" && Number.isFinite(raw.confidence) && raw.confidence >= 0 && raw.confidence <= 1 ? Number(raw.confidence.toFixed(2)) : void 0;
   return {
-    id: raw.id || `mem_${crypto3.randomBytes(5).toString("hex")}`,
+    id: raw.id || `mem_${crypto4.randomBytes(5).toString("hex")}`,
     key: String(raw.key || "").trim().slice(0, 80),
     value: String(raw.value || "").trim().slice(0, 500),
     category: ["preference", "project", "fact", "rule"].includes(raw.category) ? raw.category : "fact",
@@ -1793,8 +2091,8 @@ function createInitialPersistedData() {
 }
 function loadState() {
   try {
-    if (fs2.existsSync(STATE_FILE)) {
-      const parsed = JSON.parse(fs2.readFileSync(STATE_FILE, "utf-8"));
+    if (fs3.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs3.readFileSync(STATE_FILE, "utf-8"));
       const base = createInitialPersistedData();
       const nowMs = Date.now();
       const rawMemories = Array.isArray(parsed.memories) ? parsed.memories : base.memories;
@@ -1818,14 +2116,16 @@ function loadState() {
         if (expMs < nowMs - 24 * 60 * 60 * 1e3) return false;
         return true;
       });
+      const savedGender = parsed.config?.voiceSettings?.gender === "male" ? "male" : "female";
       return {
         config: {
           ...base.config,
           ...parsed.config || {},
-          voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+          voice: savedGender === "male" ? "Charon" : MONDAY_VOICE_IDENTITY.baseGeminiVoice,
           voiceSettings: {
             ...base.config.voiceSettings,
-            ...parsed.config?.voiceSettings || {}
+            ...parsed.config?.voiceSettings || {},
+            gender: savedGender
           }
         },
         messages: Array.isArray(parsed.messages) ? parsed.messages : base.messages,
@@ -1874,8 +2174,8 @@ function saveState() {
   try {
     ensureWorkspaceDirs();
     const tmp = `${STATE_FILE}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(db, null, 2), "utf-8");
-    fs2.renameSync(tmp, STATE_FILE);
+    fs3.writeFileSync(tmp, JSON.stringify(db, null, 2), "utf-8");
+    fs3.renameSync(tmp, STATE_FILE);
   } catch (err) {
     console.error("Failed to save state:", err);
   }
@@ -2066,7 +2366,7 @@ function appendLog(fields) {
 function appendMessage(msg) {
   const full = {
     ...msg,
-    id: `msg_${crypto3.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto4.randomBytes(6).toString("hex")}`,
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   };
   db.messages.push(full);
@@ -2081,7 +2381,7 @@ function createApproval(input) {
   const now = Date.now();
   const approval = {
     ...input,
-    id: `apr_${crypto3.randomBytes(5).toString("hex")}`,
+    id: `apr_${crypto4.randomBytes(5).toString("hex")}`,
     level: 2,
     status: "pending",
     createdAt: new Date(now).toISOString(),
@@ -2206,8 +2506,10 @@ function buildMondaySystemInstruction(ownerName, memories) {
   }).join("\n");
   const langPref = db.config.voiceSettings?.languagePreference || "auto";
   const langGuidance = langPref === "bn-BD" ? "Language preference: Bangla (\u09AC\u09BE\u0982\u09B2\u09BE). Reply naturally in conversational Bangla with authentic rhythm while keeping common technical English words accurate." : langPref === "en-US" ? "Language preference: English. Reply naturally in fluent conversational English unless the owner explicitly writes in Bangla." : "Language capability: You communicate fluently and naturally in English, Bangla (\u09AC\u09BE\u0982\u09B2\u09BE), and mixed Bangla-English conversations. Match the language or natural mix the owner uses, keeping English technical terms and names accurate inside Bangla sentences.";
+  const genderPref = db.config.voiceSettings?.gender === "male" ? "male" : "female";
+  const voiceIdentityLine = genderPref === "male" ? `You are MONDAY, an original personal AI assistant with a calm, warm, reassuring, grounded, confident masculine voice identity.` : `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`;
   return [
-    `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`,
+    voiceIdentityLine,
     `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
     `Personality: poised, gentle yet strong, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
     `Speech & delivery: Write for natural spoken conversation\u2014smooth phrasing, natural pauses, crisp sentence endings, 2 to 4 sentences unless asked for deep detail. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or overly cheerful clich\xE9s.`,
@@ -2228,16 +2530,30 @@ function getFolderAccess(folderName) {
   const match = db.permissions.folders.find((f) => f.relativePath === folderName);
   return match ? match.access : "none";
 }
+function isPasscodeRequired() {
+  return process.env.MONDAY_REQUIRE_PASSCODE === "true";
+}
 app.get("/api/auth/status", (req, res) => {
   const token = extractBearerToken(req.get("authorization"));
   const session = findValidSession(token, db.sessions);
+  const passcodeRequired = isPasscodeRequired();
   const payload = {
-    needsBootstrap: needsBootstrap(),
+    needsBootstrap: passcodeRequired ? needsBootstrap() : false,
     authenticated: Boolean(session),
-    usingEnvPasscode: Boolean(getEnvPasscode()),
+    usingEnvPasscode: passcodeRequired ? Boolean(getEnvPasscode()) : false,
     session: session ? toPublicSession(session) : null
   };
   res.json(payload);
+});
+app.post("/api/auth/open", (_req, res) => {
+  if (isPasscodeRequired()) {
+    res.status(403).json({ error: "Owner passcode login is enabled on this host." });
+    return;
+  }
+  const { token, record } = issueSession("owner", "Host Browser");
+  db.sessions.push(record);
+  saveState();
+  res.json({ token, session: toPublicSession(record) });
 });
 app.post("/api/auth/bootstrap", (req, res) => {
   if (!needsBootstrap()) {
@@ -2326,7 +2642,14 @@ app.post("/api/auth/renew", requireAuth, (req, res) => {
   old.revoked = true;
   db.sessions.push(record);
   saveState();
-  closeSocketsForSession((m) => m.sessionId === old.id, "Session rotated.");
+  for (const [ws, meta] of socketSessions.entries()) {
+    if (meta.sessionId === old.id) {
+      socketSessions.delete(ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(4e3, "Session rotated");
+      }
+    }
+  }
   res.json({ token, session: toPublicSession(record) });
 });
 app.get("/api/state", requireAuth, (req, res) => {
@@ -2351,10 +2674,13 @@ app.post("/api/config", requireOwner, (req, res) => {
     const cur = db.config.voiceSettings || { ...DEFAULT_CONFIG.voiceSettings };
     const patch = body.voiceSettings;
     const allowedLangs = ["auto", "en-US", "bn-BD", "mixed"];
+    const nextGender = patch.gender === "male" || patch.gender === "female" ? patch.gender : cur.gender === "male" ? "male" : "female";
+    db.config.voice = nextGender === "male" ? "Charon" : "Kore";
     db.config.voiceSettings = {
       speed: typeof patch.speed === "number" && Number.isFinite(patch.speed) ? Number(Math.max(0.75, Math.min(1.35, patch.speed)).toFixed(2)) : cur.speed,
       volume: typeof patch.volume === "number" && Number.isFinite(patch.volume) ? Number(Math.max(0, Math.min(1, patch.volume)).toFixed(2)) : cur.volume,
       languagePreference: patch.languagePreference && allowedLangs.includes(patch.languagePreference) ? patch.languagePreference : cur.languagePreference,
+      gender: nextGender,
       wakeWordEnabled: typeof patch.wakeWordEnabled === "boolean" ? patch.wakeWordEnabled : cur.wakeWordEnabled,
       allowInterrupt: typeof patch.allowInterrupt === "boolean" ? patch.allowInterrupt : cur.allowInterrupt,
       listeningMode: patch.listeningMode === "wake-word" || patch.listeningMode === "push-to-talk" ? patch.listeningMode : cur.listeningMode,
@@ -2369,7 +2695,7 @@ app.post("/api/config", requireOwner, (req, res) => {
     target: "host-config",
     level: 1,
     approvalStatus: "auto",
-    result: `Owner=${db.config.ownerName}, TTS=${db.config.ttsEnabled}, Lang=${db.config.voiceSettings?.languagePreference || "auto"}, Speed=${db.config.voiceSettings?.speed ?? 1}`,
+    result: `Owner=${db.config.ownerName}, TTS=${db.config.ttsEnabled}, Gender=${db.config.voiceSettings?.gender || "female"}, Voice=${db.config.voice}, Lang=${db.config.voiceSettings?.languagePreference || "auto"}, Speed=${db.config.voiceSettings?.speed ?? 1}`,
     source: deriveSource(req.authSession)
   });
   res.json({ config: db.config });
@@ -2538,7 +2864,7 @@ app.post("/api/memories", requireAuth, (req, res) => {
     }
   } else {
     db.memories.unshift({
-      id: `mem_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `mem_${crypto4.randomBytes(5).toString("hex")}`,
       key,
       value,
       category,
@@ -2628,7 +2954,7 @@ app.delete("/api/memories/:id", requireAuth, (req, res) => {
 app.delete("/api/messages", requireOwner, (_req, res) => {
   db.messages = [
     {
-      id: `msg_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `msg_${crypto4.randomBytes(5).toString("hex")}`,
       role: "assistant",
       content: `History cleared, ${db.config.ownerName}. Fresh slate \u2014 long-term memory and audit logs remain intact.`,
       source: "desktop",
@@ -2672,11 +2998,11 @@ app.get("/api/files/read", requireAuth, (req, res) => {
     res.status(403).json({ error: `Folder '${folder}' is locked by permission policy.` });
     return;
   }
-  if (!fs2.existsSync(resolved)) {
+  if (!fs3.existsSync(resolved)) {
     res.status(404).json({ error: "File not found." });
     return;
   }
-  const content = fs2.readFileSync(resolved, "utf-8").slice(0, 64e3);
+  const content = fs3.readFileSync(resolved, "utf-8").slice(0, 64e3);
   appendLog({
     action: "Read authorized file",
     target: rel,
@@ -2715,7 +3041,7 @@ app.post("/api/files/note", requireAuth, (req, res) => {
     return;
   }
   const source = deriveSource(req.authSession);
-  if (fs2.existsSync(resolved)) {
+  if (fs3.existsSync(resolved)) {
     const approval = createApproval({
       action: `Overwrite existing note "${candidateName}"`,
       target: `notes/${candidateName}`,
@@ -2729,7 +3055,7 @@ app.post("/api/files/note", requireAuth, (req, res) => {
     res.status(202).json({ requiresApproval: true, approval });
     return;
   }
-  fs2.writeFileSync(resolved, content, "utf-8");
+  fs3.writeFileSync(resolved, content, "utf-8");
   const files = listWorkspaceFiles();
   broadcast({ type: "files:updated", payload: files });
   appendLog({
@@ -2745,12 +3071,12 @@ app.post("/api/files/note", requireAuth, (req, res) => {
 app.post("/api/files/delete-request", requireAuth, (req, res) => {
   const rel = String(req.body?.path || "");
   const resolved = resolveConfinedPath(WORKSPACE_DIR, rel);
-  if (!resolved || !fs2.existsSync(resolved)) {
+  if (!resolved || !fs3.existsSync(resolved)) {
     res.status(400).json({ error: "File does not exist inside authorized workspace." });
     return;
   }
   const approval = createApproval({
-    action: `Delete file "${path2.basename(resolved)}"`,
+    action: `Delete file "${path3.basename(resolved)}"`,
     target: rel,
     consequences: "Removes the file from the active folder. A backup copy will be archived in .backups/ first.",
     requiresAdmin: false,
@@ -2878,9 +3204,9 @@ app.post("/api/approvals/:id/decide", requireOwner, async (req, res) => {
       return;
     }
     const resolved = resolveConfinedPath(WORKSPACE_DIR, rel);
-    if (resolved && fs2.existsSync(resolved)) {
+    if (resolved && fs3.existsSync(resolved)) {
       const backup = backupFileIfExists(resolved);
-      fs2.unlinkSync(resolved);
+      fs3.unlinkSync(resolved);
       outcome = `Deleted ${rel} (backup saved: ${backup || "none"}).`;
       broadcast({ type: "files:updated", payload: listWorkspaceFiles() });
     } else {
@@ -2900,7 +3226,7 @@ app.post("/api/approvals/:id/decide", requireOwner, async (req, res) => {
     const resolved = resolveConfinedPath(NOTES_DIR, filename);
     if (resolved) {
       const backup = backupFileIfExists(resolved);
-      fs2.writeFileSync(resolved, content, "utf-8");
+      fs3.writeFileSync(resolved, content, "utf-8");
       outcome = `Updated notes/${filename} (backup saved: ${backup || "none"}).`;
       broadcast({ type: "files:updated", payload: listWorkspaceFiles() });
     }
@@ -2927,7 +3253,7 @@ app.get("/api/logs/verify", requireAuth, (_req, res) => {
   res.json(verifyLogChain(db.logs));
 });
 app.post("/api/devices/pair/create", requireOwner, (req, res) => {
-  const code = String(crypto3.randomInt(1e5, 999999));
+  const code = String(crypto4.randomInt(1e5, 999999));
   const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();
   activePairing = { code, expiresAt };
   db.failedPairAttempts = 0;
@@ -2959,9 +3285,9 @@ app.post("/api/devices/pair/redeem", (req, res) => {
     res.status(400).json({ error: "Pairing code expired or not generated on the host." });
     return;
   }
-  const candidateBuf = crypto3.createHash("sha256").update(code).digest();
-  const expectedBuf = crypto3.createHash("sha256").update(activePairing.code).digest();
-  if (!crypto3.timingSafeEqual(candidateBuf, expectedBuf)) {
+  const candidateBuf = crypto4.createHash("sha256").update(code).digest();
+  const expectedBuf = crypto4.createHash("sha256").update(activePairing.code).digest();
+  if (!crypto4.timingSafeEqual(candidateBuf, expectedBuf)) {
     db.failedPairAttempts += 1;
     if (db.failedPairAttempts >= MAX_PAIR_ATTEMPTS) {
       activePairing = null;
@@ -2987,7 +3313,7 @@ app.post("/api/devices/pair/redeem", (req, res) => {
   pairRedeemLimiter.clear(`pair:${ip}`);
   broadcast({ type: "pairing:created", payload: null }, { ownerOnly: true });
   const device = {
-    id: `dev_${crypto3.randomBytes(5).toString("hex")}`,
+    id: `dev_${crypto4.randomBytes(5).toString("hex")}`,
     name,
     platform,
     pairedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -3054,6 +3380,27 @@ app.get("/api/android/export", requireOwner, async (req, res) => {
     res.send(buffer);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : "Export failed." });
+  }
+});
+app.get("/api/project/export", requireOwner, async (req, res) => {
+  try {
+    const hostUrl = safeExportHostUrl(req);
+    const pkg = await generateSafeTransferPackage(process.cwd(), hostUrl);
+    appendLog({
+      action: "Exported safe project transfer archive",
+      target: pkg.filename,
+      level: 0,
+      approvalStatus: "auto",
+      result: `Bundled ${pkg.fileCount} files (${pkg.sizeBytes} bytes, secrets/data excluded). SHA-256: ${pkg.sha256}`,
+      source: deriveSource(req.authSession)
+    });
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${pkg.filename}"`);
+    res.setHeader("X-Archive-SHA256", pkg.sha256);
+    res.setHeader("X-Archive-Files", String(pkg.fileCount));
+    res.send(pkg.buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Transfer export failed." });
   }
 });
 app.post("/api/chat", requireAuth, async (req, res) => {
@@ -3186,46 +3533,47 @@ Respond to the owner's latest message directly as MONDAY.`;
     const tStart = Date.now();
     console.log(`[MONDAY Chat] source=${source} liveSearch=${needsLiveSearch} msg="${rawMessage.slice(0, 80)}"`);
     let interaction;
+    let usedModel = "gemini-helium";
     let searchFallbackUsed = false;
     if (needsLiveSearch) {
       try {
-        interaction = await ai.interactions.create({
-          model: "gemini-helium",
+        const resSearch = await createTextInteractionWithFallback({
           input: contextPrompt,
           system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-          generation_config: { thinking_level: "low" },
-          tools: [{ type: "google_search" }],
-          store: false
+          heliumThinkingLevel: "low",
+          tools: [{ type: "google_search" }]
         });
+        interaction = resSearch.interaction;
+        usedModel = resSearch.model;
       } catch (searchErr) {
         const errMsg = searchErr instanceof Error ? searchErr.message : String(searchErr);
         console.warn(`[MONDAY Chat] google_search failed (${errMsg.slice(0, 120)}), retrying without grounding`);
-        if (/\b429\b|quota|RESOURCE_EXHAUSTED/i.test(errMsg)) {
+        if (isQuotaOrOverloadError(searchErr)) {
           searchFallbackUsed = true;
-          interaction = await ai.interactions.create({
-            model: "gemini-helium",
+          const resDirect = await createTextInteractionWithFallback({
             input: `${contextPrompt}
 
 Note: Live web search quota is temporarily unavailable on this API key. Answer directly using your built-in knowledge, and briefly mention if current live data couldn't be looked up.`,
             system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-            generation_config: { thinking_level: "low" },
-            store: false
+            heliumThinkingLevel: "low"
           });
+          interaction = resDirect.interaction;
+          usedModel = resDirect.model;
         } else {
           throw searchErr;
         }
       }
     } else {
-      interaction = await ai.interactions.create({
-        model: "gemini-helium",
+      const resDirect = await createTextInteractionWithFallback({
         input: contextPrompt,
         system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-        generation_config: { thinking_level: "low" },
-        store: false
+        heliumThinkingLevel: "low"
       });
+      interaction = resDirect.interaction;
+      usedModel = resDirect.model;
     }
     const text = interaction.output_text?.trim() || "I heard you, though the response came back empty. Say that again?";
-    console.log(`[MONDAY Chat] replied in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
+    console.log(`[MONDAY Chat] replied via ${usedModel} in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
     const sources = [];
     for (const step of interaction.steps ?? []) {
       if (step.type === "model_output") {
@@ -3252,7 +3600,7 @@ Note: Live web search quota is temporarily unavailable on this API key. Answer d
       if (!duplicate) {
         const now = (/* @__PURE__ */ new Date()).toISOString();
         db.memories.unshift({
-          id: `mem_${crypto3.randomBytes(5).toString("hex")}`,
+          id: `mem_${crypto4.randomBytes(5).toString("hex")}`,
           key: `User note (${(/* @__PURE__ */ new Date()).toLocaleDateString()})`,
           value: fact,
           category: "fact",
@@ -3276,26 +3624,27 @@ Note: Live web search quota is temporarily unavailable on this API key. Answer d
     });
     appendLog({
       action: "Responded to owner query",
-      target: "gemini-helium",
+      target: usedModel,
       level: 0,
       approvalStatus: "auto",
-      result: sources.length > 0 ? `Replied with ${sources.length} grounded web sources.` : searchFallbackUsed ? "Live web search hit quota; replied directly via gemini-helium." : "Replied with host context.",
+      result: sources.length > 0 ? `Replied via ${usedModel} with ${sources.length} grounded web sources.` : searchFallbackUsed ? `Live web search hit quota; replied directly via ${usedModel}.` : `Replied via ${usedModel} with host context.`,
       source
     });
-    res.json({ userMsg, reply, searchFallbackUsed });
+    res.json({ userMsg, reply, searchFallbackUsed, model: usedModel });
   } catch (err) {
     const message = err instanceof Error ? err.message : "AI orchestration error";
+    const isQuota = isQuotaOrOverloadError(err);
     console.error(`[MONDAY Chat] ERROR:`, message);
     appendLog({
       action: "AI request error",
-      target: "gemini-helium",
+      target: TEXT_MODEL_CHAIN.join("/"),
       level: 0,
       approvalStatus: "auto",
       result: "Failed to complete interaction.",
       error: message,
       source
     });
-    res.status(502).json({ error: message });
+    res.status(isQuota ? 429 : 502).json({ error: message });
   }
 });
 function parseStructuredBriefing(rawText) {
@@ -3382,11 +3731,9 @@ app.post("/api/research", requireAuth, async (req, res) => {
       progressPct: 26
     };
     broadcast({ type: "research:progress", payload: researchState });
-    const grounded = await ai.interactions.create({
-      model: "gemini-helium",
+    const { interaction: grounded } = await createTextInteractionWithFallback({
       input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual. Never invent numbers.`,
-      tools: [{ type: "google_search" }],
-      store: false
+      tools: [{ type: "google_search" }]
     });
     if (isCancelled()) {
       stopTimerIfCurrent();
@@ -3421,8 +3768,7 @@ app.post("/api/research", requireAuth, async (req, res) => {
     };
     broadcast({ type: "research:progress", payload: researchState });
     const groundedText = (grounded.output_text || "").trim();
-    const structured = await ai.interactions.create({
-      model: "gemini-helium",
+    const { interaction: structured } = await createTextInteractionWithFallback({
       input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts and numbers explicitly supported by the notes; leave charts empty if numeric series are absent.
 
 Notes:
@@ -3479,8 +3825,7 @@ ${groundedText}`,
           },
           required: ["headline", "summary", "narratives", "bulletsTitle", "bullets", "charts"]
         }
-      },
-      store: false
+      }
     });
     if (isCancelled()) {
       stopTimerIfCurrent();
@@ -3600,7 +3945,7 @@ ${groundedText}`,
     }
     const durationSec = Math.max(1, Math.floor((Date.now() - startMs) / 1e3));
     const report = {
-      id: `rep_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `rep_${crypto4.randomBytes(5).toString("hex")}`,
       topic,
       headline: (parsed?.headline || topic).toUpperCase(),
       summary: parsed?.summary || groundedText.slice(0, 260) || `Completed grounded research on ${topic}.`,
@@ -3623,7 +3968,7 @@ ${report.summary}
 ## Sources
 ${sources.map((s) => `- [${s.title}](${s.url})`).join("\n")}
 `;
-        fs2.writeFileSync(mdPath, md, "utf-8");
+        fs3.writeFileSync(mdPath, md, "utf-8");
         broadcast({ type: "files:updated", payload: listWorkspaceFiles() });
       }
     }
@@ -3709,13 +4054,16 @@ app.post("/api/tts", requireAuth, async (req, res) => {
     const reqLang = req.body?.languagePreference;
     const validLangs = /* @__PURE__ */ new Set(["auto", "en-US", "bn-BD", "mixed"]);
     const langPref = typeof reqLang === "string" && validLangs.has(reqLang) ? reqLang : db.config.voiceSettings?.languagePreference || "auto";
-    const result = await synthesizeWithProvider(ttsProvider, text, langPref);
+    const genderPref = req.body?.gender === "male" || req.body?.gender === "female" ? req.body.gender : db.config.voiceSettings?.gender === "male" ? "male" : "female";
+    const result = await synthesizeWithProvider(ttsProvider, text, langPref, genderPref);
     console.log(
-      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
+      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} voice=${result.plan.voice}/${result.plan.gender} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
     );
     res.json({
       audioBase64: result.audioBase64,
       mimeType: result.mimeType,
+      voice: result.plan.voice,
+      gender: result.plan.gender,
       emotion: result.plan.emotion,
       language: result.plan.language,
       languageMode: result.plan.languageMode,
@@ -3736,10 +4084,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path2.resolve(process.cwd(), "dist");
+    const distDir = path3.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
-      res.sendFile(path2.join(distDir, "index.html"));
+      res.sendFile(path3.join(distDir, "index.html"));
     });
   }
   server.listen(PORT, "0.0.0.0", () => {

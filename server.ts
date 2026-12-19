@@ -25,6 +25,7 @@ import type {
   ResearchProgress,
   SourceCitation,
   SystemTelemetry,
+  VoiceGender,
   VoiceSettings,
   WsEvent,
 } from './shared/types.js';
@@ -353,14 +354,17 @@ function loadState(): PersistedData {
         return true;
       });
 
+      const savedGender: VoiceGender =
+        parsed.config?.voiceSettings?.gender === 'male' ? 'male' : 'female';
       return {
         config: {
           ...base.config,
           ...(parsed.config || {}),
-          voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+          voice: savedGender === 'male' ? 'Charon' : MONDAY_VOICE_IDENTITY.baseGeminiVoice,
           voiceSettings: {
             ...base.config.voiceSettings!,
             ...(parsed.config?.voiceSettings || {}),
+            gender: savedGender,
           },
         },
         messages: Array.isArray(parsed.messages) ? parsed.messages : base.messages,
@@ -837,8 +841,14 @@ function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[])
       ? 'Language preference: English. Reply naturally in fluent conversational English unless the owner explicitly writes in Bangla.'
       : 'Language capability: You communicate fluently and naturally in English, Bangla (বাংলা), and mixed Bangla-English conversations. Match the language or natural mix the owner uses, keeping English technical terms and names accurate inside Bangla sentences.';
 
+  const genderPref: VoiceGender = db.config.voiceSettings?.gender === 'male' ? 'male' : 'female';
+  const voiceIdentityLine =
+    genderPref === 'male'
+      ? `You are MONDAY, an original personal AI assistant with a calm, warm, reassuring, grounded, confident masculine voice identity.`
+      : `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`;
+
   return [
-    `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`,
+    voiceIdentityLine,
     `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
     `Personality: poised, gentle yet strong, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
     `Speech & delivery: Write for natural spoken conversation—smooth phrasing, natural pauses, crisp sentence endings, 2 to 4 sentences unless asked for deep detail. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or overly cheerful clichés.`,
@@ -863,16 +873,32 @@ function getFolderAccess(folderName: string): 'none' | 'read' | 'read-write' {
 
 // ---------- Auth Endpoints ----------
 
+function isPasscodeRequired(): boolean {
+  return process.env.MONDAY_REQUIRE_PASSCODE === 'true';
+}
+
 app.get('/api/auth/status', (req: AuthedRequest, res) => {
   const token = extractBearerToken(req.get('authorization'));
   const session = findValidSession(token, db.sessions);
+  const passcodeRequired = isPasscodeRequired();
   const payload: AuthStatusResponse = {
-    needsBootstrap: needsBootstrap(),
+    needsBootstrap: passcodeRequired ? needsBootstrap() : false,
     authenticated: Boolean(session),
-    usingEnvPasscode: Boolean(getEnvPasscode()),
+    usingEnvPasscode: passcodeRequired ? Boolean(getEnvPasscode()) : false,
     session: session ? toPublicSession(session) : null,
   };
   res.json(payload);
+});
+
+app.post('/api/auth/open', (_req, res) => {
+  if (isPasscodeRequired()) {
+    res.status(403).json({ error: 'Owner passcode login is enabled on this host.' });
+    return;
+  }
+  const { token, record } = issueSession('owner', 'Host Browser');
+  db.sessions.push(record);
+  saveState();
+  res.json({ token, session: toPublicSession(record) });
 });
 
 app.post('/api/auth/bootstrap', (req, res) => {
@@ -1013,6 +1039,13 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
     const cur: VoiceSettings = db.config.voiceSettings || { ...DEFAULT_CONFIG.voiceSettings! };
     const patch = body.voiceSettings as Partial<VoiceSettings>;
     const allowedLangs: LanguagePreference[] = ['auto', 'en-US', 'bn-BD', 'mixed'];
+    const nextGender: VoiceGender =
+      patch.gender === 'male' || patch.gender === 'female'
+        ? patch.gender
+        : cur.gender === 'male'
+        ? 'male'
+        : 'female';
+    db.config.voice = nextGender === 'male' ? 'Charon' : 'Kore';
     db.config.voiceSettings = {
       speed:
         typeof patch.speed === 'number' && Number.isFinite(patch.speed)
@@ -1026,6 +1059,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
         patch.languagePreference && allowedLangs.includes(patch.languagePreference)
           ? patch.languagePreference
           : cur.languagePreference,
+      gender: nextGender,
       wakeWordEnabled:
         typeof patch.wakeWordEnabled === 'boolean' ? patch.wakeWordEnabled : cur.wakeWordEnabled,
       allowInterrupt:
@@ -1050,7 +1084,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
     target: 'host-config',
     level: 1,
     approvalStatus: 'auto',
-    result: `Owner=${db.config.ownerName}, TTS=${db.config.ttsEnabled}, Lang=${db.config.voiceSettings?.languagePreference || 'auto'}, Speed=${db.config.voiceSettings?.speed ?? 1}`,
+    result: `Owner=${db.config.ownerName}, TTS=${db.config.ttsEnabled}, Gender=${db.config.voiceSettings?.gender || 'female'}, Voice=${db.config.voice}, Lang=${db.config.voiceSettings?.languagePreference || 'auto'}, Speed=${db.config.voiceSettings?.speed ?? 1}`,
     source: deriveSource(req.authSession),
   });
   res.json({ config: db.config });
@@ -2575,13 +2609,21 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
       typeof reqLang === 'string' && validLangs.has(reqLang)
         ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
         : db.config.voiceSettings?.languagePreference || 'auto';
-    const result = await synthesizeWithProvider(ttsProvider, text, langPref);
+    const genderPref: VoiceGender =
+      req.body?.gender === 'male' || req.body?.gender === 'female'
+        ? req.body.gender
+        : db.config.voiceSettings?.gender === 'male'
+        ? 'male'
+        : 'female';
+    const result = await synthesizeWithProvider(ttsProvider, text, langPref, genderPref);
     console.log(
-      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
+      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} voice=${result.plan.voice}/${result.plan.gender} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
     );
     res.json({
       audioBase64: result.audioBase64,
       mimeType: result.mimeType,
+      voice: result.plan.voice,
+      gender: result.plan.gender,
       emotion: result.plan.emotion,
       language: result.plan.language,
       languageMode: result.plan.languageMode,
