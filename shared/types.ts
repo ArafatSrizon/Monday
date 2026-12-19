@@ -4,7 +4,32 @@ export type DevicePlatform = 'windows-host' | 'android-companion';
 
 export type AssistantVoice = 'Kore' | 'Zephyr' | 'Charon' | 'Fenrir' | 'Puck';
 
-export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'blocked';
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'blocked' | 'expired';
+
+export type EpistemicStatus =
+  | 'confirmed-fact'
+  | 'direct-observation'
+  | 'user-reported'
+  | 'inference'
+  | 'hypothesis'
+  | 'unverified';
+
+export interface AuthSessionInfo {
+  id: string;
+  role: 'owner' | 'device';
+  deviceId: string | null;
+  deviceName: string;
+  createdAt: string;
+  expiresAt: string;
+  lastSeen: string;
+}
+
+export interface AuthStatusResponse {
+  needsBootstrap: boolean;
+  authenticated: boolean;
+  usingEnvPasscode: boolean;
+  session: AuthSessionInfo | null;
+}
 
 export interface ChatMessage {
   id: string;
@@ -22,7 +47,13 @@ export interface MemoryItem {
   key: string;
   value: string;
   category: 'preference' | 'project' | 'fact' | 'rule';
+  createdAt?: string;
   updatedAt: string;
+  source?: string;
+  epistemicStatus?: EpistemicStatus;
+  confidence?: number; // 0.0 to 1.0 manually supplied/confirmed; omitted for legacy unverified entries
+  confirmed?: boolean;
+  archived?: boolean;
 }
 
 export interface SourceCitation {
@@ -93,8 +124,11 @@ export interface PendingApproval {
   requiresAdmin: boolean;
   level: 2;
   initiatedBy: 'desktop' | 'android' | 'voice-desktop' | 'voice-android';
+  requestedByDeviceId?: string;
+  resolvedBySessionId?: string;
   status: ApprovalStatus;
   createdAt: string;
+  expiresAt?: string;
   resolvedAt?: string;
   resolutionNote?: string;
   kind: 'command' | 'file_delete' | 'file_overwrite' | 'external_send' | 'setting_change';
@@ -193,6 +227,9 @@ export interface WorkspaceFileInfo {
 
 export interface WsEvent {
   type:
+    | 'auth:ok'
+    | 'auth:error'
+    | 'auth:revoked'
     | 'state:init'
     | 'message:added'
     | 'memory:updated'

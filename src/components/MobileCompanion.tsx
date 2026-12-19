@@ -17,6 +17,8 @@ import { MondayCore, type CoreStatus } from './MondayCore';
 
 interface MobileCompanionProps {
   state: MondayAppState;
+  authenticated: boolean;
+  sessionRole: 'owner' | 'device' | null;
   connected: boolean;
   coreStatus: CoreStatus;
   audioLevel: number;
@@ -25,6 +27,7 @@ interface MobileCompanionProps {
   isSending: boolean;
   pairedDeviceName: string | null;
   onPairWithCode: (code: string, deviceName: string) => Promise<{ ok: boolean; error?: string }>;
+  onLogout: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
   onToggleMic: () => void;
   onStopSpeech: () => void;
@@ -37,8 +40,8 @@ interface MobileCompanionProps {
 type MobileTab = 'core' | 'chat' | 'approvals' | 'host';
 
 export function MobileCompanion(props: MobileCompanionProps) {
-  const { state, connected, coreStatus, audioLevel, isListening, isSpeaking, isSending } = props;
-  const [tab, setTab] = useState<MobileTab>('core');
+  const { state, authenticated, sessionRole, connected, coreStatus, audioLevel, isListening, isSpeaking, isSending } = props;
+  const [tab, setTab] = useState<MobileTab>(authenticated ? 'core' : 'host');
   const [input, setInput] = useState('');
   const [pairCode, setPairCode] = useState('');
   const [deviceName, setDeviceName] = useState('Android Phone');
@@ -100,6 +103,59 @@ export function MobileCompanion(props: MobileCompanionProps) {
 
       {/* Main Mobile Content */}
       <main className="flex-1 overflow-y-auto monday-scroll px-4 py-4 pb-20">
+        {!authenticated ? (
+          <div className="space-y-4 pt-6">
+            <h2 className="font-display text-[24px] font-bold tracking-wide uppercase text-white">
+              Pair Companion
+            </h2>
+            <p className="text-[13px] text-slate-300 leading-relaxed">
+              Generate a single-use 6-digit pairing code from the host Desktop UI (<span className="font-mono text-white">Android</span> tab) to establish an authenticated session. Tokens stay in memory only.
+            </p>
+            <div className="border border-slate-800 p-4 space-y-3">
+              <input
+                type="text"
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                placeholder="Device name"
+                className="w-full bg-[#080d18] border border-slate-700/60 px-3 py-2.5 text-[13px] text-slate-100"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={pairCode}
+                  onChange={(e) => setPairCode(e.target.value)}
+                  placeholder="6-digit host code"
+                  className="flex-1 bg-[#080d18] border border-slate-700/60 px-3 py-2.5 font-mono text-[14px] tracking-widest text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await props.onPairWithCode(pairCode, deviceName);
+                    setPairMsg(res.ok ? 'Paired securely with host.' : res.error || 'Pairing failed.');
+                    if (res.ok) {
+                      setPairCode('');
+                      setTab('core');
+                    }
+                  }}
+                  className="hud-btn hud-btn-active px-4"
+                >
+                  Pair
+                </button>
+              </div>
+              {pairMsg && <p className="font-mono text-[11px] text-[#ff9bb5]">{pairMsg}</p>}
+            </div>
+            <button
+              type="button"
+              onClick={props.onExitMobile}
+              className="hud-btn w-full py-2.5 flex items-center justify-center gap-2"
+            >
+              <Monitor className="w-4 h-4" />
+              <span>Owner Sign In (Desktop)</span>
+            </button>
+          </div>
+        ) : (
+          <>
         {tab === 'core' && (
           <div className="flex flex-col items-center justify-center min-h-[calc(100vh-210px)] gap-5">
             <div className="w-64 h-64">
@@ -259,23 +315,29 @@ export function MobileCompanion(props: MobileCompanionProps) {
                   <p className="text-[14px] font-semibold text-white">{apr.action}</p>
                   <p className="font-mono text-[11px] text-slate-300 break-all">Target: {apr.target}</p>
                   <p className="text-[12px] text-slate-300">{apr.consequences}</p>
-                  <div className="flex gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void props.onDecideApproval(apr.id, 'approve')}
-                      className="hud-btn flex-1 py-2.5 flex items-center justify-center gap-1 border-emerald-500/60 text-emerald-200"
-                    >
-                      <Check className="w-4 h-4" />
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void props.onDecideApproval(apr.id, 'deny')}
-                      className="hud-btn hud-btn-danger flex-1 py-2.5"
-                    >
-                      Deny
-                    </button>
-                  </div>
+                  {sessionRole === 'owner' ? (
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void props.onDecideApproval(apr.id, 'approve')}
+                        className="hud-btn flex-1 py-2.5 flex items-center justify-center gap-1 border-emerald-500/60 text-emerald-200"
+                      >
+                        <Check className="w-4 h-4" />
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void props.onDecideApproval(apr.id, 'deny')}
+                        className="hud-btn hud-btn-danger flex-1 py-2.5"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="font-mono text-[10px] text-amber-200/90 pt-1">
+                      Owner session required on the desktop host to approve or deny Level 2 actions.
+                    </p>
+                  )}
                 </div>
               ))
             )}
@@ -293,43 +355,16 @@ export function MobileCompanion(props: MobileCompanionProps) {
               <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
                 Device Session
               </p>
-              {props.pairedDeviceName ? (
-                <p className="text-[13px] text-emerald-300">
-                  Authenticated as {props.pairedDeviceName}. Shared memory & history synced live.
-                </p>
-              ) : (
-                <>
-                  <input
-                    type="text"
-                    value={deviceName}
-                    onChange={(e) => setDeviceName(e.target.value)}
-                    placeholder="Device name"
-                    className="w-full bg-[#080d18] border border-slate-700/60 px-3 py-2 text-[13px] text-slate-100"
-                  />
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={pairCode}
-                      onChange={(e) => setPairCode(e.target.value)}
-                      placeholder="6-digit host code"
-                      className="flex-1 bg-[#080d18] border border-slate-700/60 px-3 py-2 font-mono text-[14px] tracking-widest text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await props.onPairWithCode(pairCode, deviceName);
-                        setPairMsg(res.ok ? 'Paired securely with host.' : res.error || 'Pairing failed.');
-                        if (res.ok) setPairCode('');
-                      }}
-                      className="hud-btn px-3"
-                    >
-                      Pair
-                    </button>
-                  </div>
-                  {pairMsg && <p className="font-mono text-[10px] text-slate-300">{pairMsg}</p>}
-                </>
-              )}
+              <p className="text-[13px] text-emerald-300">
+                Authenticated as {props.pairedDeviceName || (sessionRole === 'owner' ? 'Owner Host Session' : 'Companion Device')}.
+              </p>
+              <button
+                type="button"
+                onClick={() => void props.onLogout()}
+                className="hud-btn hud-btn-danger w-full py-2"
+              >
+                {sessionRole === 'device' ? 'Unpair & Sign Out' : 'Sign Out'}
+              </button>
             </div>
 
             {/* Host Status */}
@@ -378,9 +413,12 @@ export function MobileCompanion(props: MobileCompanionProps) {
             </button>
           </div>
         )}
+          </>
+        )}
       </main>
 
       {/* Bottom Mobile Navigation */}
+      {authenticated && (
       <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md border-t border-slate-800/90 bg-[#030306]/98 grid grid-cols-4 z-30">
         {(
           [
@@ -404,6 +442,7 @@ export function MobileCompanion(props: MobileCompanionProps) {
           </button>
         ))}
       </nav>
+      )}
     </div>
   );
 }

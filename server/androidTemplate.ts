@@ -41,9 +41,9 @@ include(":app")
 
   root.file(
     'README_BUILD_APK.md',
-    `# MONDAY Android Companion
+    `# MONDAY Android Companion (Native Kotlin + Jetpack Compose)
 
-Native Kotlin + Jetpack Compose companion client for your MONDAY host (${safeHostUrl}).
+Native Android client for your authenticated MONDAY host (${safeHostUrl}).
 
 ## Requirements
 - Android Studio Ladybug (2024.2+) or JDK 17 + Android SDK 35
@@ -55,16 +55,18 @@ Native Kotlin + Jetpack Compose companion client for your MONDAY host (${safeHos
 3. Run \`./gradlew assembleDebug\` (or click Build -> Build APK(s) in Android Studio).
 4. Install \`app/build/outputs/apk/debug/app-debug.apk\` onto your Android phone.
 
-## Secure Pairing
-1. Open the MONDAY host desktop interface and click **ANDROID**.
-2. Generate a single-use 6-digit pairing code.
-3. Launch the app on your phone, confirm the host URL (\`${safeHostUrl}\`), and enter the 6-digit code.
-4. Session tokens are kept in Android encrypted storage (EncryptedSharedPreferences) and may be revoked instantly from either device.
+## Secure Pairing & Encrypted Storage
+1. Sign in as Owner on your MONDAY Windows host and open **ANDROID**.
+2. Generate a single-use 6-digit pairing code (expires in 3 minutes, throttled after 5 failed guesses).
+3. Launch the Android app, confirm the HTTPS host URL, and redeem the 6-digit code.
+4. The issued session token is stored inside Android \`EncryptedSharedPreferences\` (AES-256-GCM backed by Android Keystore) — never in plaintext preferences.
+5. WebSocket sync authenticates using an initial JSON \`auth\` frame after TLS connect so tokens never appear in URL query logs.
+6. Revoking the device from the Windows host immediately invalidates both REST and WebSocket sessions.
 
-## Safety Boundaries
-- Voice commands never independently authorize Level 2 operations.
-- Sensitive approvals always show the exact target, command preview, and consequences before you tap Approve or Deny.
-- Emergency Stop cancels speech, pending actions, and automation on the host immediately.
+## Safety Note
+- Voice input never independently authorizes Level 2 actions.
+- High-impact actions must be reviewed and confirmed by the authenticated owner session.
+- \`usesCleartextTraffic\` is disabled by default; for local home Wi-Fi HTTP testing you should place a local HTTPS proxy or explicitly enable cleartext only for your LAN IP via \`network_security_config.xml\`.
 `
   );
 
@@ -89,8 +91,8 @@ android {
         applicationId = "app.monday.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         buildConfigField("String", "DEFAULT_HOST_URL", "\\"${safeHostUrl}\\"")
     }
 
@@ -160,6 +162,52 @@ dependencies {
   }
 
   javaDir.file(
+    'SecureSessionStore.kt',
+    `package app.monday.companion
+
+import android.content.Context
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+
+class SecureSessionStore(context: Context) {
+    private val masterKey = MasterKey.Builder(context)
+        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+        .build()
+
+    private val prefs = EncryptedSharedPreferences.create(
+        context,
+        "monday_secure_session",
+        masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+
+    var hostUrl: String
+        get() = prefs.getString("host_url", BuildConfig.DEFAULT_HOST_URL) ?: BuildConfig.DEFAULT_HOST_URL
+        set(value) = prefs.edit().putString("host_url", value.trimEnd('/')).apply()
+
+    var sessionToken: String?
+        get() = prefs.getString("session_token", null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove("session_token").apply()
+            else prefs.edit().putString("session_token", value).apply()
+        }
+
+    var deviceId: String?
+        get() = prefs.getString("device_id", null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove("device_id").apply()
+            else prefs.edit().putString("device_id", value).apply()
+        }
+
+    fun clearSession() {
+        prefs.edit().remove("session_token").remove("device_id").apply()
+    }
+}
+`
+  );
+
+  javaDir.file(
     'MondayApiClient.kt',
     `package app.monday.companion
 
@@ -169,6 +217,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -177,6 +228,7 @@ class MondayApiClient(private val hostUrl: String, private val sessionToken: Str
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private fun authHeaders(builder: Request.Builder): Request.Builder {
@@ -199,39 +251,100 @@ class MondayApiClient(private val hostUrl: String, private val sessionToken: Str
                 .post(body)
                 .build()
             client.newCall(request).execute().use { res ->
-                JSONObject(res.body?.string() ?: "{}")
+                JSONObject(res.body?.string() ?: "{}").put("_status", res.code)
             }
         }
 
     suspend fun fetchState(): JSONObject = withContext(Dispatchers.IO) {
+        val request = authHeaders(Request.Builder().url("$hostUrl/api/state").get()).build()
+        client.newCall(request).execute().use { res ->
+            JSONObject(res.body?.string() ?: "{}").put("_status", res.code)
+        }
+    }
+
+    suspend fun renewSession(): JSONObject = withContext(Dispatchers.IO) {
         val request = authHeaders(
-            Request.Builder().url("$hostUrl/api/state").get()
+            Request.Builder()
+                .url("$hostUrl/api/auth/renew")
+                .post("{}".toRequestBody(jsonType))
         ).build()
         client.newCall(request).execute().use { res ->
-            JSONObject(res.body?.string() ?: "{}")
+            JSONObject(res.body?.string() ?: "{}").put("_status", res.code)
         }
     }
 
     suspend fun sendMessage(message: String): JSONObject = withContext(Dispatchers.IO) {
-        val body = JSONObject()
-            .put("message", message)
-            .put("source", "android")
-            .toString()
-            .toRequestBody(jsonType)
+        val body = JSONObject().put("message", message).toString().toRequestBody(jsonType)
         val request = authHeaders(
             Request.Builder().url("$hostUrl/api/chat").post(body)
         ).build()
         client.newCall(request).execute().use { res ->
-            JSONObject(res.body?.string() ?: "{}")
+            JSONObject(res.body?.string() ?: "{}").put("_status", res.code)
+        }
+    }
+
+    suspend fun fetchTtsWav(text: String): JSONObject = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("text", text).toString().toRequestBody(jsonType)
+        val request = authHeaders(
+            Request.Builder().url("$hostUrl/api/tts").post(body)
+        ).build()
+        client.newCall(request).execute().use { res ->
+            JSONObject(res.body?.string() ?: "{}").put("_status", res.code)
         }
     }
 
     suspend fun triggerEmergencyStop(): Boolean = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("reason", "Triggered from Android companion").toString().toRequestBody(jsonType)
+        val body = JSONObject()
+            .put("reason", "Triggered from Android companion")
+            .toString()
+            .toRequestBody(jsonType)
         val request = authHeaders(
             Request.Builder().url("$hostUrl/api/emergency-stop").post(body)
         ).build()
         client.newCall(request).execute().use { it.isSuccessful }
+    }
+
+    fun connectWebSocket(
+        onEvent: (JSONObject) -> Unit,
+        onStatus: (String) -> Unit,
+        onUnauthorized: () -> Unit
+    ): WebSocket {
+        val wsUrl = hostUrl
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/ws"
+        val req = Request.Builder().url(wsUrl).build()
+        return client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!sessionToken.isNullOrBlank()) {
+                    val authFrame = JSONObject()
+                        .put("type", "auth")
+                        .put("token", sessionToken)
+                    webSocket.send(authFrame.toString())
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                runCatching { JSONObject(text) }.onSuccess { json ->
+                    when (json.optString("type")) {
+                        "auth:ok" -> onStatus("Live sync connected")
+                        "auth:error", "auth:revoked" -> {
+                            onStatus("Session revoked or expired")
+                            onUnauthorized()
+                        }
+                        else -> onEvent(json)
+                    }
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == 1008) onUnauthorized()
+                onStatus("Disconnected ($code)")
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                onStatus("Offline — reconnecting...")
+            }
+        })
     }
 }
 `
@@ -274,17 +387,8 @@ fun MondayCoreOrb(modifier: Modifier = Modifier.size(160.dp), isSpeaking: Boolea
         val baseRadius = (size.minDimension / 2f) * 0.78f * pulse
         val crimson = Color(0xFFFF1F5A)
 
-        drawCircle(
-            color = crimson.copy(alpha = 0.16f),
-            radius = baseRadius * 1.15f,
-            center = center
-        )
-        drawCircle(
-            color = crimson,
-            radius = baseRadius,
-            center = center,
-            style = Stroke(width = 3f)
-        )
+        drawCircle(color = crimson.copy(alpha = 0.16f), radius = baseRadius * 1.15f, center = center)
+        drawCircle(color = crimson, radius = baseRadius, center = center, style = Stroke(width = 3f))
         drawArc(
             color = Color.White.copy(alpha = 0.85f),
             startAngle = angle,
@@ -308,9 +412,16 @@ fun MondayCoreOrb(modifier: Modifier = Modifier.size(160.dp), isSpeaking: Boolea
     'MainActivity.kt',
     `package app.monday.companion
 
+import android.app.Activity
+import android.content.Intent
+import android.media.MediaPlayer
 import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.util.Base64
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -321,11 +432,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.WebSocket
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -340,15 +455,130 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun MondayMobileScreen() {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var hostUrl by remember { mutableStateOf(BuildConfig.DEFAULT_HOST_URL) }
+    val store = remember { SecureSessionStore(context) }
+
+    var hostUrl by remember { mutableStateOf(store.hostUrl) }
     var pairingCode by remember { mutableStateOf("") }
-    var token by remember { mutableStateOf<String?>(null) }
+    var token by remember { mutableStateOf(store.sessionToken) }
     var input by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("Ready to pair with host") }
+    var status by remember { mutableStateOf(if (token == null) "Ready to pair with host" else "Connecting...") }
     var messages by remember { mutableStateOf(listOf<String>()) }
+    var isSpeaking by remember { mutableStateOf(false) }
+    var activeSocket by remember { mutableStateOf<WebSocket?>(null) }
+    var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     val api = remember(hostUrl, token) { MondayApiClient(hostUrl, token) }
+
+    fun stopAudio() {
+        runCatching {
+            activePlayer?.stop()
+            activePlayer?.release()
+        }
+        activePlayer = null
+        isSpeaking = false
+    }
+
+    fun playReplyAudio(text: String) {
+        scope.launch {
+            val res = api.fetchTtsWav(text)
+            val b64 = res.optString("audioBase64")
+            if (b64.isNotBlank()) {
+                runCatching {
+                    stopAudio()
+                    val wavBytes = Base64.decode(b64, Base64.DEFAULT)
+                    val tmp = File.createTempFile("monday_reply", ".wav", context.cacheDir)
+                    tmp.writeBytes(wavBytes)
+                    val player = MediaPlayer().apply {
+                        setDataSource(tmp.absolutePath)
+                        setOnCompletionListener {
+                            tmp.delete()
+                            isSpeaking = false
+                        }
+                        prepare()
+                        start()
+                    }
+                    activePlayer = player
+                    isSpeaking = true
+                }.onFailure {
+                    status = "Audio playback failed: \${it.message}"
+                }
+            }
+        }
+    }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                messages = messages + "You: $spoken"
+                scope.launch {
+                    val res = api.sendMessage(spoken)
+                    if (res.optInt("_status") == 401) {
+                        store.clearSession()
+                        token = null
+                        status = "Session expired — please pair again"
+                    } else {
+                        val reply = res.optJSONObject("reply")?.optString("content")
+                        if (!reply.isNullOrBlank()) {
+                            messages = messages + "MONDAY: $reply"
+                            playReplyAudio(reply)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(hostUrl, token) {
+        if (token.isNullOrBlank()) return@LaunchedEffect
+        var backoffMs = 1500L
+        while (!token.isNullOrBlank()) {
+            var shouldRetry = true
+            val ws = api.connectWebSocket(
+                onEvent = { evt ->
+                    if (evt.optString("type") == "message:added") {
+                        val payload = evt.optJSONObject("payload")
+                        val content = payload?.optString("content") ?: return@connectWebSocket
+                        val role = payload.optString("role")
+                        val line = (if (role == "user") "You: " else "MONDAY: ") + content
+                        if (messages.lastOrNull() != line) {
+                            messages = messages + line
+                        }
+                    } else if (evt.optString("type") == "emergency:state") {
+                        val stopped = evt.optJSONObject("payload")?.optBoolean("emergencyStopped") == true
+                        if (stopped) {
+                            stopAudio()
+                            status = "Emergency stop active on host"
+                        }
+                    }
+                },
+                onStatus = { status = it },
+                onUnauthorized = {
+                    shouldRetry = false
+                    stopAudio()
+                    store.clearSession()
+                    token = null
+                }
+            )
+            activeSocket = ws
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2).coerceAtMost(15000L)
+            if (!shouldRetry) break
+            // Avoid tight reconnect loop while socket remains open
+            break
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stopAudio()
+            activeSocket?.close(1000, "closed")
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -362,36 +592,29 @@ private fun MondayMobileScreen() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "MONDAY",
-                color = Color.White,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-            )
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        api.triggerEmergencyStop()
-                        status = "Emergency stop sent to host"
-                    }
+            Text("MONDAY", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            OutlinedButton(onClick = {
+                stopAudio()
+                scope.launch {
+                    api.triggerEmergencyStop()
+                    status = "Emergency stop sent to host"
                 }
-            ) {
+            }) {
                 Text("STOP", color = Color(0xFFFF1F5A), fontFamily = FontFamily.Monospace)
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        MondayCoreOrb(isSpeaking = false)
+        Spacer(Modifier.height(14.dp))
+        MondayCoreOrb(isSpeaking = isSpeaking)
         Spacer(Modifier.height(8.dp))
         Text(status, color = Color(0xFF94A3B8), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
-        if (token == null) {
+        if (token.isNullOrBlank()) {
             OutlinedTextField(
                 value = hostUrl,
                 onValueChange = { hostUrl = it },
-                label = { Text("Host URL") },
+                label = { Text("Host URL (HTTPS)") },
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
@@ -407,11 +630,15 @@ private fun MondayMobileScreen() {
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF1F5A)),
                 onClick = {
                     scope.launch {
+                        store.hostUrl = hostUrl
                         val res = api.redeemPairingCode(pairingCode, android.os.Build.MODEL)
                         val session = res.optString("token")
                         if (session.isNotBlank()) {
+                            store.sessionToken = session
+                            store.deviceId = res.optJSONObject("device")?.optString("id")
                             token = session
-                            status = "Paired with MONDAY host"
+                            pairingCode = ""
+                            status = "Paired securely with MONDAY host"
                         } else {
                             status = res.optString("error", "Pairing failed")
                         }
@@ -434,6 +661,38 @@ private fun MondayMobileScreen() {
                     }
                 }
             }
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        stopAudio()
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to MONDAY")
+                        }
+                        runCatching { voiceLauncher.launch(intent) }
+                            .onFailure { status = "Voice input unavailable on this device" }
+                    }
+                ) {
+                    Text("Speak", color = Color.White)
+                }
+                if (isSpeaking) {
+                    OutlinedButton(onClick = { stopAudio() }) {
+                        Text("Halt", color = Color(0xFFFF1F5A))
+                    }
+                }
+                OutlinedButton(onClick = {
+                    stopAudio()
+                    activeSocket?.close(1000, "disconnect")
+                    store.clearSession()
+                    token = null
+                    status = "Disconnected"
+                }) {
+                    Text("Unpair", color = Color(0xFF94A3B8))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = input,
@@ -451,8 +710,17 @@ private fun MondayMobileScreen() {
                             messages = messages + "You: $text"
                             scope.launch {
                                 val res = api.sendMessage(text)
-                                val reply = res.optJSONObject("reply")?.optString("content") ?: "Sent."
-                                messages = messages + "MONDAY: $reply"
+                                if (res.optInt("_status") == 401) {
+                                    store.clearSession()
+                                    token = null
+                                    status = "Session expired — please pair again"
+                                } else {
+                                    val reply = res.optJSONObject("reply")?.optString("content")
+                                    if (!reply.isNullOrBlank()) {
+                                        messages = messages + "MONDAY: $reply"
+                                        playReplyAudio(reply)
+                                    }
+                                }
                             }
                         }
                     }

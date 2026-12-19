@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { OctagonX, Send } from 'lucide-react';
 import type {
   ActivityLogEntry,
+  AuthSessionInfo,
+  AuthStatusResponse,
   BriefingReport,
   ChatMessage,
+  EpistemicStatus,
   MemoryItem,
   MondayAppState,
   MondayConfig,
@@ -23,6 +26,7 @@ import { BriefingReportHUD } from './components/BriefingReportHUD';
 import { DesktopPanels, type DrawerTab } from './components/DesktopPanels';
 import { MobileCompanion } from './components/MobileCompanion';
 import { EmergencyStopBanner } from './components/EmergencyStopBanner';
+import { AuthGate } from './components/AuthGate';
 
 type SpeechRecognitionLike = {
   lang: string;
@@ -110,8 +114,12 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('mode') === 'mobile';
   });
   const [pairedDeviceName, setPairedDeviceName] = useState<string | null>(null);
-  const [, setSessionToken] = useState<string | null>(null);
-  const [deviceId, setDeviceId] = useState<string | null>(null);
+  // Session token is held strictly in JS memory — never localStorage or sessionStorage.
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [usingEnvPasscode, setUsingEnvPasscode] = useState(false);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [pendingReplayText, setPendingReplayText] = useState<string | null>(null);
 
@@ -128,6 +136,11 @@ export default function App() {
   const latestTranscriptRef = useRef('');
   const submittedTurnRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    authTokenRef.current = sessionToken;
+  }, [sessionToken]);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -212,6 +225,42 @@ export default function App() {
     }
   }, [cleanupMicStream]);
 
+  const clearAuthSession = useCallback(
+    (toastMsg?: string) => {
+      stopSpeech();
+      stopMic();
+      wsRef.current?.close();
+      wsRef.current = null;
+      authTokenRef.current = null;
+      setSessionToken(null);
+      setAuthSession(null);
+      setPairedDeviceName(null);
+      setWsConnected(false);
+      setLoaded(false);
+      setActiveTab(null);
+      if (toastMsg) showError(toastMsg);
+    },
+    [showError, stopMic, stopSpeech]
+  );
+
+  const apiFetch = useCallback(
+    async (input: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (authTokenRef.current) {
+        headers.set('Authorization', `Bearer ${authTokenRef.current}`);
+      }
+      if (init.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      const res = await fetch(input, { ...init, headers });
+      if (res.status === 401 && authTokenRef.current) {
+        clearAuthSession('Session expired or revoked. Please sign in again.');
+      }
+      return res;
+    },
+    [clearAuthSession]
+  );
+
   // Natural spoken response via Gemini TTS (audio/wav), with visible error handling & autoplay recovery
   const speakText = useCallback(
     async (text: string) => {
@@ -236,9 +285,8 @@ export default function App() {
       console.log(`[MONDAY Voice] 7. tts request seq=${seq} chars=${text.length}`);
 
       try {
-        const res = await fetch('/api/tts', {
+        const res = await apiFetch('/api/tts', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text }),
         });
 
@@ -358,17 +406,52 @@ export default function App() {
         }
       }
     },
-    [showError, stopSpeech]
+    [apiFetch, showError, stopSpeech]
   );
 
-  // Initial state hydration + resilient WebSocket sync
+  // Check host auth status on boot (no stored tokens read from localStorage)
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      const data = (await res.json()) as AuthStatusResponse;
+      setNeedsBootstrap(Boolean(data.needsBootstrap));
+      setUsingEnvPasscode(Boolean(data.usingEnvPasscode));
+    } catch {
+      // Keep sign-in gate visible if unreachable
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
   useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  // Authenticated state hydration + first-frame authenticated WebSocket sync
+  useEffect(() => {
+    if (!sessionToken) {
+      setWsConnected(false);
+      return;
+    }
+
     let active = true;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let backoff = 1000;
 
     const applyEvent = (evt: WsEvent) => {
       switch (evt.type) {
+        case 'auth:ok': {
+          const ses = evt.payload as AuthSessionInfo;
+          setAuthSession(ses);
+          setWsConnected(true);
+          break;
+        }
+        case 'auth:error':
+        case 'auth:revoked': {
+          const reason = typeof evt.payload === 'string' ? evt.payload : 'Session expired or revoked.';
+          clearAuthSession(reason);
+          break;
+        }
         case 'state:init': {
           const init = evt.payload as MondayAppState;
           setState(init);
@@ -477,15 +560,17 @@ export default function App() {
     };
 
     const connectWs = () => {
-      if (!active) return;
+      if (!active || !authTokenRef.current) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const q = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws${q}`);
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
         backoff = 1000;
-        setWsConnected(true);
+        // First-frame authenticated handshake (no URL query tokens)
+        if (authTokenRef.current) {
+          ws.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
+        }
       };
 
       ws.onmessage = (event) => {
@@ -499,19 +584,19 @@ export default function App() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setWsConnected(false);
-        if (active) {
+        if (active && ev.code !== 1008 && authTokenRef.current) {
           reconnectTimer = setTimeout(connectWs, backoff);
           backoff = Math.min(10000, backoff * 1.6);
         }
       };
     };
 
-    fetch('/api/state')
-      .then((r) => r.json())
-      .then((data: MondayAppState) => {
-        if (!active) return;
+    apiFetch('/api/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: MondayAppState | null) => {
+        if (!active || !data) return;
         setState(data);
         setLoaded(true);
         if (data.messages.length > 0) {
@@ -520,7 +605,9 @@ export default function App() {
           setCaptionSpeaker(last.role === 'user' ? 'owner' : 'monday');
         }
       })
-      .catch(() => setLoaded(true));
+      .catch(() => {
+        if (active) setLoaded(true);
+      });
 
     connectWs();
 
@@ -529,7 +616,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [deviceId, stopMic, stopSpeech]);
+  }, [apiFetch, clearAuthSession, sessionToken, stopMic, stopSpeech]);
 
   const sendMessage = useCallback(
     async (text: string, sourceOverride?: 'desktop' | 'android' | 'voice-desktop' | 'voice-android') => {
@@ -541,14 +628,13 @@ export default function App() {
       setCaption(cleaned);
       setCaptionSpeaker('owner');
 
-      const source = sourceOverride || (mobileMode ? 'android' : 'desktop');
-      console.log(`[MONDAY Voice] 5. sending transcript to /api/chat source=${source} text="${cleaned}"`);
+      const isVoice = sourceOverride === 'voice-desktop' || sourceOverride === 'voice-android';
+      console.log(`[MONDAY Voice] 5. sending transcript to /api/chat voice=${isVoice} text="${cleaned}"`);
 
       try {
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: cleaned, source }),
+          body: JSON.stringify({ message: cleaned, voice: isVoice }),
         });
         const data = (await res.json()) as {
           error?: string;
@@ -583,7 +669,7 @@ export default function App() {
         setIsSending(false);
       }
     },
-    [mobileMode, showError, speakText, unlockAudio]
+    [apiFetch, showError, speakText, unlockAudio]
   );
 
   const startResearch = useCallback(
@@ -592,10 +678,9 @@ export default function App() {
       setCaption(`Starting grounded research on ${topic}...`);
       setCaptionSpeaker('monday');
       try {
-        const res = await fetch('/api/research', {
+        const res = await apiFetch('/api/research', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ topic, source: mobileMode ? 'android' : 'desktop' }),
+          body: JSON.stringify({ topic }),
         });
         const data = (await res.json()) as { error?: string; report?: BriefingReport };
         if (!res.ok) {
@@ -611,7 +696,7 @@ export default function App() {
         showError(err instanceof Error ? err.message : 'Research connection error.');
       }
     },
-    [mobileMode, showError, speakText, state.config.ownerName]
+    [apiFetch, showError, speakText, state.config.ownerName]
   );
 
   const toggleMic = useCallback(async () => {
@@ -770,31 +855,35 @@ export default function App() {
     stopSpeech();
     stopMic();
     try {
-      await fetch('/api/emergency-stop', {
+      await apiFetch('/api/emergency-stop', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          reason: `Owner activated emergency stop from ${mobileMode ? 'Android companion' : 'Windows host'}.`,
-          source: mobileMode ? 'android' : 'desktop',
+          reason: `Owner activated emergency stop from ${mobileMode ? 'companion view' : 'desktop host'}.`,
         }),
       });
     } catch {
       showError('Failed to reach host during emergency stop.');
     }
-  }, [mobileMode, showError, stopMic, stopSpeech]);
+  }, [apiFetch, mobileMode, showError, stopMic, stopSpeech]);
 
   const resumeEmergencyStop = useCallback(async () => {
-    await fetch('/api/emergency-resume', { method: 'POST' });
-  }, []);
+    const res = await apiFetch('/api/emergency-resume', { method: 'POST' });
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      showError(d.error || 'Owner session required to resume.');
+    }
+  }, [apiFetch, showError]);
 
-  const setActiveReport = useCallback(async (reportId: string | null) => {
-    setState((prev) => ({ ...prev, activeReportId: reportId }));
-    await fetch('/api/report/active', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reportId }),
-    });
-  }, []);
+  const setActiveReport = useCallback(
+    async (reportId: string | null) => {
+      setState((prev) => ({ ...prev, activeReportId: reportId }));
+      await apiFetch('/api/report/active', {
+        method: 'POST',
+        body: JSON.stringify({ reportId }),
+      });
+    },
+    [apiFetch]
+  );
 
   const handleWalkthrough = useCallback(
     (report: BriefingReport) => {
@@ -807,112 +896,164 @@ export default function App() {
     [isSpeaking, speakText, stopSpeech]
   );
 
-  const updateConfig = useCallback(async (patch: Partial<MondayConfig>) => {
-    const res = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { config: MondayConfig };
-      setState((prev) => ({ ...prev, config: data.config }));
-    }
-  }, []);
+  const updateConfig = useCallback(
+    async (patch: Partial<MondayConfig>) => {
+      const res = await apiFetch('/api/config', {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { config: MondayConfig };
+        setState((prev) => ({ ...prev, config: data.config }));
+      } else {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        showError(d.error || 'Could not update configuration.');
+      }
+    },
+    [apiFetch, showError]
+  );
 
-  const updatePermissions = useCallback(async (patch: Partial<PermissionSettings>) => {
-    const res = await fetch('/api/permissions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { permissions: PermissionSettings };
-      setState((prev) => ({ ...prev, permissions: data.permissions }));
-    }
-  }, []);
+  const updatePermissions = useCallback(
+    async (patch: Partial<PermissionSettings>) => {
+      const res = await apiFetch('/api/permissions', {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { permissions: PermissionSettings };
+        setState((prev) => ({ ...prev, permissions: data.permissions }));
+      } else {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        showError(d.error || 'Could not update permissions.');
+      }
+    },
+    [apiFetch, showError]
+  );
 
   const decideApproval = useCallback(
     async (id: string, decision: 'approve' | 'deny') => {
-      const res = await fetch(`/api/approvals/${id}/decide`, {
+      const res = await apiFetch(`/api/approvals/${id}/decide`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, via: 'ui' }),
+        body: JSON.stringify({ decision }),
       });
       if (!res.ok) {
-        const d = (await res.json()) as { error?: string };
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
         showError(d.error || 'Could not process approval.');
       }
     },
-    [showError]
+    [apiFetch, showError]
   );
 
-  const runCommand = useCallback(async (command: string) => {
-    const res = await fetch('/api/commands/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command, source: 'desktop' }),
-    });
-    return (await res.json()) as {
-      ok?: boolean;
-      blocked?: boolean;
-      requiresApproval?: boolean;
-      output?: string;
-      reason?: string;
-      level?: number;
-    };
-  }, []);
+  const runCommand = useCallback(
+    async (command: string) => {
+      const res = await apiFetch('/api/commands/run', {
+        method: 'POST',
+        body: JSON.stringify({ command }),
+      });
+      return (await res.json()) as {
+        ok?: boolean;
+        blocked?: boolean;
+        requiresApproval?: boolean;
+        output?: string;
+        reason?: string;
+        level?: number;
+      };
+    },
+    [apiFetch]
+  );
 
   const verifyLogs = useCallback(async () => {
-    const res = await fetch('/api/logs/verify');
+    const res = await apiFetch('/api/logs/verify');
     return (await res.json()) as { valid: boolean; checkedCount: number; brokenAtId?: string };
-  }, []);
+  }, [apiFetch]);
 
   const saveMemory = useCallback(
-    async (key: string, value: string, category: 'preference' | 'project' | 'fact' | 'rule') => {
-      await fetch('/api/memories', {
+    async (payload: {
+      key: string;
+      value: string;
+      category: 'preference' | 'project' | 'fact' | 'rule';
+      epistemicStatus: EpistemicStatus;
+      confidence?: number;
+      source?: string;
+    }) => {
+      const res = await apiFetch('/api/memories', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key, value, category }),
+        body: JSON.stringify(payload),
       });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        return { error: d.error || 'Could not save memory.' };
+      }
+      return {};
     },
-    []
+    [apiFetch]
   );
 
-  const deleteMemory = useCallback(async (id: string) => {
-    await fetch(`/api/memories/${id}`, { method: 'DELETE' });
-  }, []);
+  const patchMemory = useCallback(
+    async (id: string, patch: Partial<MemoryItem>) => {
+      const res = await apiFetch(`/api/memories/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        showError(d.error || 'Could not update memory.');
+        return { error: d.error || 'Could not update memory.' };
+      }
+      return {};
+    },
+    [apiFetch, showError]
+  );
 
-  const createNote = useCallback(async (filename: string, content: string) => {
-    const res = await fetch('/api/files/note', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename, content, source: 'desktop' }),
-    });
-    const data = (await res.json()) as { error?: string; requiresApproval?: boolean };
-    if (!res.ok && res.status !== 202) {
-      return { error: data.error || 'Could not save note.' };
-    }
-    return { requiresApproval: data.requiresApproval };
-  }, []);
+  const deleteMemory = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/memories/${id}`, { method: 'DELETE' });
+    },
+    [apiFetch]
+  );
 
-  const readFile = useCallback(async (relPath: string) => {
-    const res = await fetch(`/api/files/read?path=${encodeURIComponent(relPath)}`);
-    const data = (await res.json()) as { content?: string; error?: string };
-    if (!res.ok) return { error: data.error || 'Access denied.' };
-    return { content: data.content };
-  }, []);
+  const createNote = useCallback(
+    async (filename: string, content: string) => {
+      const res = await apiFetch('/api/files/note', {
+        method: 'POST',
+        body: JSON.stringify({ filename, content }),
+      });
+      const data = (await res.json()) as { error?: string; requiresApproval?: boolean };
+      if (!res.ok && res.status !== 202) {
+        return { error: data.error || 'Could not save note.' };
+      }
+      return { requiresApproval: data.requiresApproval };
+    },
+    [apiFetch]
+  );
 
-  const requestDeleteFile = useCallback(async (relPath: string) => {
-    await fetch('/api/files/delete-request', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: relPath, source: 'desktop' }),
-    });
-  }, []);
+  const readFile = useCallback(
+    async (relPath: string) => {
+      const res = await apiFetch(`/api/files/read?path=${encodeURIComponent(relPath)}`);
+      const data = (await res.json()) as { content?: string; error?: string };
+      if (!res.ok) return { error: data.error || 'Access denied.' };
+      return { content: data.content };
+    },
+    [apiFetch]
+  );
+
+  const requestDeleteFile = useCallback(
+    async (relPath: string) => {
+      await apiFetch('/api/files/delete-request', {
+        method: 'POST',
+        body: JSON.stringify({ path: relPath }),
+      });
+    },
+    [apiFetch]
+  );
 
   const createPairingCode = useCallback(async () => {
-    await fetch('/api/devices/pair/create', { method: 'POST' });
-  }, []);
+    const res = await apiFetch('/api/devices/pair/create', { method: 'POST' });
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      showError(d.error || 'Owner session required to generate pairing codes.');
+    }
+  }, [apiFetch, showError]);
 
   const pairWithCode = useCallback(async (code: string, name: string) => {
     const res = await fetch('/api/devices/pair/redeem', {
@@ -920,23 +1061,77 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code, name, platform: 'web-mobile' }),
     });
-    const data = (await res.json()) as { error?: string; token?: string; device?: PairedDevice };
+    const data = (await res.json()) as {
+      error?: string;
+      token?: string;
+      device?: PairedDevice;
+      session?: AuthSessionInfo;
+    };
     if (!res.ok || !data.token || !data.device) {
       return { ok: false, error: data.error || 'Pairing failed.' };
     }
+    authTokenRef.current = data.token;
     setSessionToken(data.token);
-    setDeviceId(data.device.id);
+    setAuthSession(data.session || null);
     setPairedDeviceName(data.device.name);
     return { ok: true };
   }, []);
 
-  const revokeDevice = useCallback(async (id: string) => {
-    await fetch(`/api/devices/${id}`, { method: 'DELETE' });
-  }, []);
+  const revokeDevice = useCallback(
+    async (id: string) => {
+      const res = await apiFetch(`/api/devices/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        showError(d.error || 'Owner session required to revoke devices.');
+      }
+    },
+    [apiFetch, showError]
+  );
+
+  const exportAndroid = useCallback(async () => {
+    const res = await apiFetch('/api/android/export');
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      return { error: d.error || 'Owner session required to export Android project.' };
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'monday-android-companion.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return {};
+  }, [apiFetch]);
+
+  const renewSession = useCallback(async () => {
+    const res = await apiFetch('/api/auth/renew', { method: 'POST' });
+    if (!res.ok) return;
+    const data = (await res.json()) as { token: string; session: AuthSessionInfo };
+    authTokenRef.current = data.token;
+    setSessionToken(data.token);
+    setAuthSession(data.session);
+  }, [apiFetch]);
+
+  const logout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network errors on logout
+    }
+    clearAuthSession();
+    void refreshAuthStatus();
+  }, [apiFetch, clearAuthSession, refreshAuthStatus]);
 
   const clearHistory = useCallback(async () => {
-    await fetch('/api/messages', { method: 'DELETE' });
-  }, []);
+    const res = await apiFetch('/api/messages', { method: 'DELETE' });
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      showError(d.error || 'Owner session required to clear history.');
+    }
+  }, [apiFetch, showError]);
 
   const activeReport = state.reports.find((r) => r.id === state.activeReportId) || null;
   const pendingCount = state.approvals.filter((a) => a.status === 'pending').length;
@@ -958,15 +1153,46 @@ export default function App() {
     ? 'frontal'
     : 'tilted';
 
+  // ==================== AUTH GATE (Desktop Mode) ====================
+  if (!mobileMode && !sessionToken) {
+    if (authChecking) {
+      return (
+        <div className="min-h-screen w-screen bg-[#030306] text-slate-400 flex items-center justify-center font-mono text-[11px] uppercase tracking-[0.16em]">
+          Checking host session...
+        </div>
+      );
+    }
+    return (
+      <AuthGate
+        needsBootstrap={needsBootstrap}
+        usingEnvPasscode={usingEnvPasscode}
+        onAuthenticated={(token, session) => {
+          authTokenRef.current = token;
+          setSessionToken(token);
+          setAuthSession(session);
+          setNeedsBootstrap(false);
+        }}
+        onSwitchToMobilePairing={() => {
+          setMobileMode(true);
+          const url = new URL(window.location.href);
+          url.searchParams.set('mode', 'mobile');
+          window.history.replaceState({}, '', url.toString());
+        }}
+      />
+    );
+  }
+
   // ==================== MOBILE COMPANION VIEW ====================
   if (mobileMode) {
     return (
       <>
-        {state.emergencyStopped && (
+        {sessionToken && state.emergencyStopped && (
           <EmergencyStopBanner reason={state.emergencyReason} onResume={() => void resumeEmergencyStop()} />
         )}
         <MobileCompanion
           state={state}
+          authenticated={Boolean(sessionToken)}
+          sessionRole={authSession?.role || null}
           connected={wsConnected}
           coreStatus={coreStatus}
           audioLevel={audioLevel}
@@ -975,6 +1201,7 @@ export default function App() {
           isSending={isSending}
           pairedDeviceName={pairedDeviceName}
           onPairWithCode={pairWithCode}
+          onLogout={logout}
           onSendMessage={(txt) => sendMessage(txt, 'android')}
           onToggleMic={() => void toggleMic()}
           onStopSpeech={stopSpeech}
@@ -1207,6 +1434,7 @@ export default function App() {
       <DesktopPanels
         activeTab={activeTab}
         state={state}
+        authSession={authSession}
         isSending={isSending}
         onClose={() => setActiveTab(null)}
         onSendMessage={(txt) => sendMessage(txt, 'desktop')}
@@ -1219,12 +1447,16 @@ export default function App() {
         onRunCommand={runCommand}
         onVerifyLogs={verifyLogs}
         onSaveMemory={saveMemory}
+        onPatchMemory={patchMemory}
         onDeleteMemory={deleteMemory}
         onCreateNote={createNote}
         onReadFile={readFile}
         onRequestDeleteFile={requestDeleteFile}
         onCreatePairingCode={createPairingCode}
         onRevokeDevice={revokeDevice}
+        onExportAndroid={exportAndroid}
+        onRenewSession={renewSession}
+        onLogout={logout}
         onOpenMobileMode={() => {
           setActiveTab(null);
           setMobileMode(true);

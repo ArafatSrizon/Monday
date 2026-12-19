@@ -29,23 +29,68 @@ export function ensureWorkspaceDirs(): void {
   }
 }
 
+const MAX_BACKUPS = 30;
+const ALLOWED_NOTE_EXTENSIONS = new Set(['.txt', '.md', '.json', '.csv']);
+
+export function isAllowedNoteExtension(filename: string): boolean {
+  const ext = path.extname(filename || '').toLowerCase();
+  return ALLOWED_NOTE_EXTENSIONS.has(ext);
+}
+
 /**
  * Strictly resolves a user-supplied relative path inside baseDir.
- * Blocks traversal (`..`), absolute paths, and symlink escape attempts.
+ * Blocks traversal (`..`), absolute paths, Windows drive/UNC prefixes,
+ * sensitive filenames, and symlink/junction escapes via realpathSync.
  */
 export function resolveConfinedPath(baseDir: string, relativePath: string): string | null {
+  ensureWorkspaceDirs();
   const cleaned = (relativePath || '').replace(/\\/g, '/').trim();
-  if (!cleaned || cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned)) {
+  if (
+    !cleaned ||
+    cleaned.startsWith('/') ||
+    cleaned.startsWith('//') ||
+    cleaned.includes('\0') ||
+    /^[a-zA-Z]:/.test(cleaned)
+  ) {
     return null;
   }
-  const normalizedBase = path.resolve(baseDir);
-  const resolved = path.resolve(normalizedBase, cleaned);
-  if (!resolved.startsWith(normalizedBase + path.sep) && resolved !== normalizedBase) {
+
+  let canonicalBase: string;
+  try {
+    canonicalBase = fs.realpathSync(path.resolve(baseDir));
+  } catch {
+    canonicalBase = path.resolve(baseDir);
+  }
+
+  const resolved = path.resolve(canonicalBase, cleaned);
+  if (!resolved.startsWith(canonicalBase + path.sep)) {
     return null;
   }
+
+  // Verify existing path and parent directories do not escape via symlinks or Windows junctions
+  let checkTarget = resolved;
+  while (!fs.existsSync(checkTarget)) {
+    const parent = path.dirname(checkTarget);
+    if (parent === checkTarget) break;
+    checkTarget = parent;
+  }
+  if (fs.existsSync(checkTarget)) {
+    try {
+      const realTarget = fs.realpathSync(checkTarget);
+      if (realTarget !== canonicalBase && !realTarget.startsWith(canonicalBase + path.sep)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
   const lower = cleaned.toLowerCase();
-  const forbiddenSegments = [
-    '.ssh',
+  const segments = lower.split('/');
+  if (segments.some((s) => s === '..' || s === '.backups' || s === '.git' || s === '.ssh')) {
+    return null;
+  }
+  const forbiddenSubstrings = [
     'login data',
     'cookies',
     'keychain',
@@ -55,10 +100,11 @@ export function resolveConfinedPath(baseDir: string, relativePath: string): stri
     '.env',
     'token',
     'wallets',
-    'sam',
+    'ntds.dit',
     'shadow',
+    'monday-state.json',
   ];
-  if (forbiddenSegments.some((seg) => lower.includes(seg))) {
+  if (forbiddenSubstrings.some((seg) => lower.includes(seg))) {
     return null;
   }
   return resolved;
@@ -70,20 +116,32 @@ export function listWorkspaceFiles(): WorkspaceFileInfo[] {
 
   const scan = (dir: string, folderLabel: string) => {
     if (!fs.existsSync(dir)) return;
+    let canonicalDir: string;
+    try {
+      canonicalDir = fs.realpathSync(dir);
+    } catch {
+      return;
+    }
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isFile()) {
-        const stat = fs.statSync(fullPath);
-        const rel = path.relative(WORKSPACE_DIR, fullPath).replace(/\\/g, '/');
-        results.push({
-          name: entry.name,
-          relativePath: rel,
-          sizeBytes: stat.size,
-          modifiedAt: stat.mtime.toISOString(),
-          folder: folderLabel,
-        });
+        try {
+          const realFile = fs.realpathSync(fullPath);
+          if (!realFile.startsWith(canonicalDir + path.sep)) continue;
+          const stat = fs.statSync(realFile);
+          const rel = path.relative(WORKSPACE_DIR, fullPath).replace(/\\/g, '/');
+          results.push({
+            name: entry.name,
+            relativePath: rel,
+            sizeBytes: stat.size,
+            modifiedAt: stat.mtime.toISOString(),
+            folder: folderLabel,
+          });
+        } catch {
+          continue;
+        }
       }
     }
   };
@@ -100,6 +158,21 @@ export function backupFileIfExists(filePath: string): string | null {
   const backupName = `${Date.now()}_${safeBase}.bak`;
   const backupPath = path.join(BACKUPS_DIR, backupName);
   fs.copyFileSync(filePath, backupPath);
+
+  // Enforce backup retention limit (keep newest MAX_BACKUPS entries)
+  try {
+    const backups = fs
+      .readdirSync(BACKUPS_DIR, { withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => ({ name: e.name, full: path.join(BACKUPS_DIR, e.name), mtime: fs.statSync(path.join(BACKUPS_DIR, e.name)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of backups.slice(MAX_BACKUPS)) {
+      fs.unlinkSync(old.full);
+    }
+  } catch {
+    // Non-fatal retention cleanup error
+  }
+
   return backupName;
 }
 
@@ -132,14 +205,43 @@ export function checkAdminRequired(command: string): boolean {
   );
 }
 
-const ALLOWED_COMMANDS: Record<string, { bin: string; args: string[]; description: string }> = {
+const ALLOWED_COMMANDS: Record<
+  string,
+  { bin?: string; args?: string[]; builtin?: () => string; description: string }
+> = {
   whoami: { bin: 'whoami', args: [], description: 'Displays the current OS user identity.' },
-  uptime: { bin: 'uptime', args: [], description: 'Displays host system uptime.' },
-  date: { bin: 'date', args: [], description: 'Displays current system clock time.' },
+  uptime: {
+    builtin: () => {
+      const s = Math.floor(process.uptime());
+      return `Host process uptime: ${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
+    },
+    description: 'Displays host uptime (cross-platform).',
+  },
+  date: {
+    builtin: () => new Date().toISOString(),
+    description: 'Displays current UTC host clock time.',
+  },
   'node -v': { bin: process.execPath, args: ['-v'], description: 'Displays active Node.js runtime version.' },
-  'uname -a': { bin: 'uname', args: ['-a'], description: 'Displays kernel and OS platform info.' },
-  'ls notes': { bin: 'ls', args: ['-la', NOTES_DIR], description: 'Lists files inside authorized notes folder.' },
-  'ls reports': { bin: 'ls', args: ['-la', REPORTS_DIR], description: 'Lists files inside authorized reports folder.' },
+  platform: {
+    builtin: () => `${process.platform} ${process.arch} (node ${process.version})`,
+    description: 'Displays host platform and architecture.',
+  },
+  'ls notes': {
+    builtin: () => {
+      ensureWorkspaceDirs();
+      const items = fs.readdirSync(NOTES_DIR).filter((n) => !n.startsWith('.'));
+      return items.length ? items.join('\n') : '(notes folder is empty)';
+    },
+    description: 'Lists files inside authorized notes folder (Windows & Linux safe).',
+  },
+  'ls reports': {
+    builtin: () => {
+      ensureWorkspaceDirs();
+      const items = fs.readdirSync(REPORTS_DIR).filter((n) => !n.startsWith('.'));
+      return items.length ? items.join('\n') : '(reports folder is empty)';
+    },
+    description: 'Lists files inside authorized reports folder (Windows & Linux safe).',
+  },
 };
 
 export function classifyCommand(rawCommand: string): {
@@ -184,7 +286,7 @@ export function classifyCommand(rawCommand: string): {
     level: 2,
     allowed: false,
     requiresAdmin: checkAdminRequired(normalized),
-    reason: 'Command is outside the read-only allowlist and requires explicit Level 2 owner approval.',
+    reason: 'Command is outside the explicit read-only allowlist and requires owner approval.',
     normalized,
   };
 }
@@ -194,16 +296,26 @@ export async function executeSafeCommand(normalizedKey: string): Promise<{ ok: b
   if (!entry) {
     return {
       ok: false,
-      output: 'Blocked: Only explicitly allowlisted read-only commands may execute in this sandbox.',
+      output: 'Blocked: Only explicitly allowlisted read-only commands may execute in this host runtime.',
     };
   }
+  if (entry.builtin) {
+    try {
+      return { ok: true, output: entry.builtin().slice(0, 16000) };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Builtin command failed.' };
+    }
+  }
+  if (!entry.bin) {
+    return { ok: false, output: 'Command entry is misconfigured.' };
+  }
   try {
-    const { stdout, stderr } = await execFileAsync(entry.bin, entry.args, {
+    const { stdout, stderr } = await execFileAsync(entry.bin, entry.args || [], {
       timeout: 5000,
       maxBuffer: 128 * 1024,
       windowsHide: true,
     });
-    const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
+    const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n').slice(0, 16000);
     return { ok: true, output: combined || '(completed with no output)' };
   } catch (err) {
     return {

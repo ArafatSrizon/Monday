@@ -4,15 +4,17 @@ import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import type {
   ActivityLogEntry,
   AssistantVoice,
+  AuthStatusResponse,
   BriefingBlock,
   BriefingReport,
   ChatMessage,
+  EpistemicStatus,
   MemoryItem,
   MondayAppState,
   MondayConfig,
@@ -36,10 +38,23 @@ import {
   ensureWorkspaceDirs,
   executeSafeCommand,
   getAllowedCommandList,
+  isAllowedNoteExtension,
   listWorkspaceFiles,
   resolveConfinedPath,
   verifyLogChain,
 } from './server/safety.js';
+import {
+  RateLimiter,
+  extractBearerToken,
+  findValidSession,
+  hashPassword,
+  hashToken,
+  issueSession,
+  toPublicSession,
+  verifyEnvPasscode,
+  verifyPassword,
+  type StoredSessionRecord,
+} from './server/auth.js';
 import {
   DEFAULT_CONFIG,
   DEFAULT_PERMISSIONS,
@@ -51,6 +66,23 @@ import { generateAndroidProjectZip } from './server/androidTemplate.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const STATE_FILE = path.join(DATA_DIR, 'monday-state.json');
+const APPROVAL_TTL_MS = 15 * 60 * 1000;
+const PAIRING_TTL_MS = 3 * 60 * 1000;
+const MAX_PAIR_ATTEMPTS = 5;
+
+const VALID_EPISTEMIC: ReadonlySet<EpistemicStatus> = new Set([
+  'confirmed-fact',
+  'direct-observation',
+  'user-reported',
+  'inference',
+  'hypothesis',
+  'unverified',
+]);
+
+// Extend Express Request with verified session info
+interface AuthedRequest extends Request {
+  authSession?: StoredSessionRecord;
+}
 
 // Shared Gemini client for text, reasoning, and Google Search grounding.
 const ai = new GoogleGenAI({
@@ -76,6 +108,9 @@ interface PersistedData {
   logs: ActivityLogEntry[];
   devices: PairedDevice[];
   deviceTokenHashes: Record<string, string>;
+  ownerCredentialHash: string | null;
+  sessions: StoredSessionRecord[];
+  failedPairAttempts: number;
   emergencyStopped: boolean;
   emergencyReason: string | null;
 }
@@ -129,6 +164,38 @@ function getTelemetry(): SystemTelemetry {
   };
 }
 
+function migrateLegacyMemory(raw: MemoryItem): MemoryItem {
+  const now = new Date().toISOString();
+  const epistemicStatus: EpistemicStatus =
+    raw.epistemicStatus && VALID_EPISTEMIC.has(raw.epistemicStatus)
+      ? raw.epistemicStatus
+      : 'unverified';
+  const confidence =
+    typeof raw.confidence === 'number' &&
+    Number.isFinite(raw.confidence) &&
+    raw.confidence >= 0 &&
+    raw.confidence <= 1
+      ? Number(raw.confidence.toFixed(2))
+      : undefined;
+
+  // Backward-compatible migration: never invent confidence scores or fabricated evidence.
+  return {
+    id: raw.id || `mem_${crypto.randomBytes(5).toString('hex')}`,
+    key: String(raw.key || '').trim().slice(0, 80),
+    value: String(raw.value || '').trim().slice(0, 500),
+    category: ['preference', 'project', 'fact', 'rule'].includes(raw.category)
+      ? raw.category
+      : 'fact',
+    createdAt: raw.createdAt || raw.updatedAt || now,
+    updatedAt: raw.updatedAt || now,
+    source: raw.source || 'legacy-state',
+    epistemicStatus,
+    ...(confidence !== undefined ? { confidence } : {}),
+    confirmed: typeof raw.confirmed === 'boolean' ? raw.confirmed : false,
+    archived: typeof raw.archived === 'boolean' ? raw.archived : false,
+  };
+}
+
 function createInitialPersistedData(): PersistedData {
   const bootLog = createLogEntry('GENESIS', {
     action: 'MONDAY host initialized',
@@ -141,7 +208,15 @@ function createInitialPersistedData(): PersistedData {
   return {
     config: { ...DEFAULT_CONFIG },
     messages: [...INITIAL_MESSAGES],
-    memories: [...INITIAL_MEMORIES],
+    memories: INITIAL_MEMORIES.map((m) =>
+      migrateLegacyMemory({
+        ...m,
+        source: 'default-seed',
+        epistemicStatus: 'user-reported',
+        confirmed: false,
+        archived: false,
+      })
+    ),
     reports: [REFERENCE_VR_REPORT],
     activeReportId: null,
     permissions: structuredClone(DEFAULT_PERMISSIONS),
@@ -149,6 +224,9 @@ function createInitialPersistedData(): PersistedData {
     logs: [bootLog],
     devices: [],
     deviceTokenHashes: {},
+    ownerCredentialHash: null,
+    sessions: [],
+    failedPairAttempts: 0,
     emergencyStopped: false,
     emergencyReason: null,
   };
@@ -159,10 +237,35 @@ function loadState(): PersistedData {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as Partial<PersistedData>;
       const base = createInitialPersistedData();
+      const nowMs = Date.now();
+      const rawMemories = Array.isArray(parsed.memories) ? parsed.memories : base.memories;
+      const migratedMemories = rawMemories.map(migrateLegacyMemory);
+
+      const rawApprovals = Array.isArray(parsed.approvals) ? parsed.approvals : [];
+      const migratedApprovals: PendingApproval[] = rawApprovals.map((a) => {
+        if (!a.expiresAt) {
+          const baseMs = Date.parse(a.createdAt || '') || nowMs;
+          return {
+            ...a,
+            expiresAt: new Date(baseMs + APPROVAL_TTL_MS).toISOString(),
+          };
+        }
+        return a;
+      });
+
+      const rawSessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+      const liveSessions = rawSessions.filter((s) => {
+        if (!s || typeof s.tokenHash !== 'string' || !s.expiresAt) return false;
+        const expMs = Date.parse(s.expiresAt) || 0;
+        if (s.revoked && expMs < nowMs - 24 * 60 * 60 * 1000) return false;
+        if (expMs < nowMs - 24 * 60 * 60 * 1000) return false;
+        return true;
+      });
+
       return {
         config: { ...base.config, ...(parsed.config || {}) },
         messages: Array.isArray(parsed.messages) ? parsed.messages : base.messages,
-        memories: Array.isArray(parsed.memories) ? parsed.memories : base.memories,
+        memories: migratedMemories,
         reports:
           Array.isArray(parsed.reports) && parsed.reports.length > 0
             ? parsed.reports
@@ -172,18 +275,27 @@ function loadState(): PersistedData {
           ? {
               ...base.permissions,
               ...parsed.permissions,
+              requireUiForLevel2: true,
               folders: Array.isArray(parsed.permissions.folders)
                 ? parsed.permissions.folders
                 : base.permissions.folders,
             }
           : base.permissions,
-        approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
+        approvals: migratedApprovals,
+        // Preserve existing SHA-256 hash chain untouched
         logs: Array.isArray(parsed.logs) && parsed.logs.length > 0 ? parsed.logs : base.logs,
         devices: Array.isArray(parsed.devices) ? parsed.devices : [],
         deviceTokenHashes:
           parsed.deviceTokenHashes && typeof parsed.deviceTokenHashes === 'object'
             ? parsed.deviceTokenHashes
             : {},
+        ownerCredentialHash:
+          typeof parsed.ownerCredentialHash === 'string' && parsed.ownerCredentialHash
+            ? parsed.ownerCredentialHash
+            : null,
+        sessions: liveSessions,
+        failedPairAttempts:
+          typeof parsed.failedPairAttempts === 'number' ? parsed.failedPairAttempts : 0,
         emergencyStopped: Boolean(parsed.emergencyStopped),
         emergencyReason: parsed.emergencyReason || null,
       };
@@ -198,6 +310,7 @@ let db: PersistedData = loadState();
 let activePairing: { code: string; expiresAt: string } | null = null;
 let researchAbort: AbortController | null = null;
 let researchTimer: NodeJS.Timeout | null = null;
+let researchGen = 0;
 
 let researchState: ResearchProgress = {
   active: false,
@@ -221,7 +334,41 @@ function saveState(): void {
   }
 }
 
-function getClientState(): MondayAppState {
+function getEnvPasscode(): string {
+  return (process.env.MONDAY_OWNER_PASSCODE || '').trim();
+}
+
+function needsBootstrap(): boolean {
+  return !getEnvPasscode() && !db.ownerCredentialHash;
+}
+
+function expireStaleApprovals(): boolean {
+  const now = Date.now();
+  let changed = false;
+  for (const apr of db.approvals) {
+    if (apr.status === 'pending' && apr.expiresAt) {
+      if (Date.parse(apr.expiresAt) <= now) {
+        apr.status = 'expired';
+        apr.resolvedAt = new Date(now).toISOString();
+        apr.resolutionNote = 'Expired automatically before owner confirmation.';
+        broadcast({ type: 'approval:updated', payload: apr });
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveState();
+  return changed;
+}
+
+function getClientState(includeOwnerSecrets: boolean): MondayAppState {
+  expireStaleApprovals();
+  const validPairing =
+    includeOwnerSecrets &&
+    activePairing &&
+    new Date(activePairing.expiresAt).getTime() > Date.now()
+      ? activePairing
+      : null;
+
   return {
     config: db.config,
     messages: db.messages.slice(-120),
@@ -232,10 +379,7 @@ function getClientState(): MondayAppState {
     approvals: db.approvals,
     logs: [...db.logs].reverse().slice(0, 200),
     devices: db.devices,
-    pairingCode:
-      activePairing && new Date(activePairing.expiresAt).getTime() > Date.now()
-        ? activePairing
-        : null,
+    pairingCode: validPairing,
     emergencyStopped: db.emergencyStopped,
     emergencyReason: db.emergencyReason,
     telemetry: getTelemetry(),
@@ -244,14 +388,11 @@ function getClientState(): MondayAppState {
   };
 }
 
-function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
-}
-
 function safeHttpUrl(raw: string): string | null {
   try {
     const u = new URL(raw);
     if (u.protocol === 'https:' || u.protocol === 'http:') {
+      u.hash = '';
       return u.toString();
     }
     return null;
@@ -260,21 +401,151 @@ function safeHttpUrl(raw: string): string | null {
   }
 }
 
-// Express & WebSocket Setup
+function safeExportHostUrl(req: Request): string {
+  const envUrl = process.env.APP_URL;
+  if (envUrl) {
+    const safe = safeHttpUrl(envUrl);
+    if (safe) return safe.replace(/\/$/, '');
+  }
+  const rawHost = String(req.get('host') || `localhost:${PORT}`).trim();
+  const hostValid = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost);
+  const proto = req.protocol === 'https' ? 'https' : 'http';
+  return hostValid ? `${proto}://${rawHost}` : `http://localhost:${PORT}`;
+}
+
+function deriveSource(
+  session: StoredSessionRecord | undefined,
+  voiceHint = false
+): 'desktop' | 'android' | 'voice-desktop' | 'voice-android' {
+  const isDevice = session?.role === 'device';
+  if (isDevice) return voiceHint ? 'voice-android' : 'android';
+  return voiceHint ? 'voice-desktop' : 'desktop';
+}
+
+function isOriginAllowed(origin: string | undefined, req: Request): boolean {
+  if (!origin) return true; // Non-browser / native Android / curl
+  try {
+    const originUrl = new URL(origin);
+    const reqHost = req.get('host');
+    if (reqHost && originUrl.host === reqHost) return true;
+    const envUrl = process.env.APP_URL;
+    if (envUrl) {
+      const appUrl = new URL(envUrl);
+      if (originUrl.origin === appUrl.origin) return true;
+    }
+    if (
+      (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1') &&
+      (originUrl.port === String(PORT) || !originUrl.port)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// Express & Security Middleware
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '2mb' }));
+app.disable('x-powered-by');
+app.use(express.json({ limit: '256kb' }));
 
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+
+  if (
+    req.path.startsWith('/api/') &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+    !isOriginAllowed(req.get('origin'), req)
+  ) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  next();
+});
+
+// Rate Limiters (zero-cost in-memory sliding window)
+const loginLimiter = new RateLimiter(5, 15 * 60 * 1000);
+const pairRedeemLimiter = new RateLimiter(5, 10 * 60 * 1000);
+const chatLimiter = new RateLimiter(30, 60 * 1000);
+const ttsLimiter = new RateLimiter(30, 60 * 1000);
+const researchLimiter = new RateLimiter(6, 10 * 60 * 1000);
+
+function getClientIp(req: Request): string {
+  return String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req.get('authorization'));
+  const session = findValidSession(token, db.sessions);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please sign in or pair this device.' });
+    return;
+  }
+  session.lastSeen = new Date().toISOString();
+  req.authSession = session;
+  next();
+}
+
+function requireOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (req.authSession?.role !== 'owner') {
+      res.status(403).json({ error: 'Owner session required for this action.' });
+      return;
+    }
+    next();
+  });
+}
+
+// WebSocket Setup with First-Frame Authentication
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 32 * 1024 });
 
-const sockets = new Set<WebSocket>();
+interface SocketSessionMeta {
+  sessionId: string;
+  role: 'owner' | 'device';
+  deviceId: string | null;
+}
 
-function broadcast(event: WsEvent): void {
+const socketSessions = new Map<WebSocket, SocketSessionMeta>();
+
+function isSessionCurrentlyValid(sessionId: string): StoredSessionRecord | null {
+  const now = Date.now();
+  const s = db.sessions.find((item) => item.id === sessionId);
+  if (!s || s.revoked || Date.parse(s.expiresAt) <= now) return null;
+  return s;
+}
+
+function broadcast(event: WsEvent, opts?: { ownerOnly?: boolean }): void {
   const raw = JSON.stringify(event);
-  for (const ws of sockets) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(raw);
+  for (const [ws, meta] of socketSessions.entries()) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    const valid = isSessionCurrentlyValid(meta.sessionId);
+    if (!valid) {
+      ws.send(JSON.stringify({ type: 'auth:revoked', payload: 'Session expired or revoked.' } satisfies WsEvent));
+      ws.close(1008, 'Session expired or revoked');
+      socketSessions.delete(ws);
+      continue;
+    }
+    if (opts?.ownerOnly && valid.role !== 'owner') {
+      continue;
+    }
+    ws.send(raw);
+  }
+}
+
+function closeSocketsForSession(predicate: (meta: SocketSessionMeta) => boolean, reason: string): void {
+  for (const [ws, meta] of socketSessions.entries()) {
+    if (predicate(meta)) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'auth:revoked', payload: reason } satisfies WsEvent));
+        ws.close(1008, reason);
+      }
+      socketSessions.delete(ws);
     }
   }
 }
@@ -310,14 +581,16 @@ function appendMessage(msg: Omit<ChatMessage, 'id' | 'timestamp'>): ChatMessage 
 }
 
 function createApproval(
-  input: Omit<PendingApproval, 'id' | 'status' | 'createdAt' | 'level'>
+  input: Omit<PendingApproval, 'id' | 'status' | 'createdAt' | 'expiresAt' | 'level'>
 ): PendingApproval {
+  const now = Date.now();
   const approval: PendingApproval = {
     ...input,
     id: `apr_${crypto.randomBytes(5).toString('hex')}`,
     level: 2,
     status: 'pending',
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + APPROVAL_TTL_MS).toISOString(),
   };
   db.approvals.unshift(approval);
   saveState();
@@ -327,30 +600,89 @@ function createApproval(
     target: approval.target,
     level: 2,
     approvalStatus: 'pending',
-    result: 'Awaiting explicit owner UI confirmation (voice alone rejected).',
+    result: 'Awaiting explicit owner UI confirmation (15m TTL; voice alone rejected).',
     source: approval.initiatedBy,
   });
   return approval;
 }
 
 wss.on('connection', (ws, req) => {
-  sockets.add(ws);
-  const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);
-  const deviceId = url.searchParams.get('deviceId');
-  if (deviceId) {
-    const dev = db.devices.find((d) => d.id === deviceId && d.status !== 'revoked');
-    if (dev) {
-      dev.status = 'online';
-      dev.lastSeen = new Date().toISOString();
-      broadcast({ type: 'device:updated', payload: db.devices });
+  let authed = false;
+  let boundMeta: SocketSessionMeta | null = null;
+
+  const activateSession = (session: StoredSessionRecord) => {
+    if (authed) return;
+    authed = true;
+    clearTimeout(authTimeout);
+    session.lastSeen = new Date().toISOString();
+    boundMeta = {
+      sessionId: session.id,
+      role: session.role,
+      deviceId: session.deviceId,
+    };
+    socketSessions.set(ws, boundMeta);
+
+    if (session.deviceId) {
+      const dev = db.devices.find((d) => d.id === session.deviceId && d.status !== 'revoked');
+      if (dev) {
+        dev.status = 'online';
+        dev.lastSeen = new Date().toISOString();
+        broadcast({ type: 'device:updated', payload: db.devices });
+      }
+    }
+
+    ws.send(JSON.stringify({ type: 'auth:ok', payload: toPublicSession(session) } satisfies WsEvent));
+    ws.send(
+      JSON.stringify({
+        type: 'state:init',
+        payload: getClientState(session.role === 'owner'),
+      } satisfies WsEvent)
+    );
+  };
+
+  const authTimeout = setTimeout(() => {
+    if (!authed && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'auth:error', payload: 'Authentication timeout.' } satisfies WsEvent));
+      ws.close(1008, 'Authentication timeout');
+    }
+  }, 8000);
+
+  // Support optional Bearer header on upgrade for native clients
+  const headerToken = extractBearerToken(req.headers.authorization);
+  if (headerToken) {
+    const headerSession = findValidSession(headerToken, db.sessions);
+    if (headerSession) {
+      activateSession(headerSession);
     }
   }
 
-  ws.send(JSON.stringify({ type: 'state:init', payload: getClientState() } satisfies WsEvent));
-
   ws.on('message', (data) => {
     try {
-      const msg = JSON.parse(data.toString()) as { type?: string };
+      const msg = JSON.parse(data.toString()) as { type?: string; token?: string };
+      if (!authed) {
+        if (msg.type === 'auth' && typeof msg.token === 'string') {
+          const valid = findValidSession(msg.token, db.sessions);
+          if (!valid) {
+            ws.send(JSON.stringify({ type: 'auth:error', payload: 'Invalid or expired session token.' } satisfies WsEvent));
+            ws.close(1008, 'Invalid session token');
+            return;
+          }
+          activateSession(valid);
+          return;
+        }
+        ws.send(JSON.stringify({ type: 'auth:error', payload: 'First frame must authenticate.' } satisfies WsEvent));
+        ws.close(1008, 'Unauthenticated');
+        return;
+      }
+
+      // Re-check session validity on incoming authenticated frames
+      if (boundMeta && !isSessionCurrentlyValid(boundMeta.sessionId)) {
+        ws.send(JSON.stringify({ type: 'auth:revoked', payload: 'Session expired or revoked.' } satisfies WsEvent));
+        ws.close(1008, 'Session expired or revoked');
+        socketSessions.delete(ws);
+        return;
+      }
+
       if (msg.type === 'ping') {
         ws.send(JSON.stringify({ type: 'pong' }));
       }
@@ -360,29 +692,42 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
-    sockets.delete(ws);
-    if (deviceId) {
-      const dev = db.devices.find((d) => d.id === deviceId && d.status === 'online');
-      if (dev) {
-        dev.status = 'offline';
-        dev.lastSeen = new Date().toISOString();
-        broadcast({ type: 'device:updated', payload: db.devices });
+    clearTimeout(authTimeout);
+    socketSessions.delete(ws);
+    if (boundMeta?.deviceId) {
+      const stillConnected = Array.from(socketSessions.values()).some(
+        (m) => m.deviceId === boundMeta!.deviceId
+      );
+      if (!stillConnected) {
+        const dev = db.devices.find((d) => d.id === boundMeta!.deviceId && d.status === 'online');
+        if (dev) {
+          dev.status = 'offline';
+          dev.lastSeen = new Date().toISOString();
+          broadcast({ type: 'device:updated', payload: db.devices });
+        }
       }
     }
   });
 });
 
-// Periodically push live telemetry (Level 0 observe data) to connected clients.
+// Periodically push live telemetry & expire stale approvals to authenticated clients
 setInterval(() => {
-  if (sockets.size > 0) {
+  expireStaleApprovals();
+  if (socketSessions.size > 0) {
     broadcast({ type: 'telemetry:update', payload: getTelemetry() });
   }
 }, 5000);
 
 function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[]): string {
-  const memBlock = memories
+  const activeMemories = memories
+    .filter((m) => !m.archived)
     .slice(0, 18)
-    .map((m) => `- ${m.key} (${m.category}): ${m.value}`)
+    .map((m) => {
+      const status = m.epistemicStatus || 'unverified';
+      const conf = typeof m.confidence === 'number' ? `, conf=${m.confidence.toFixed(2)}` : '';
+      const confFlag = m.confirmed ? ', owner-confirmed' : '';
+      return `- ${m.key} (${m.category}, ${status}${conf}${confFlag}): ${m.value}`;
+    })
     .join('\n');
 
   return [
@@ -390,13 +735,14 @@ function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[])
     `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
     `Personality: poised, direct, sharp, slightly dry-witted when the moment fits (like a loyal engineering partner working late), respectful, and willing to challenge flawed assumptions instead of blindly flattering.`,
     `Keep spoken-friendly responses concise (2 to 4 crisp sentences unless the owner explicitly asks for deep detail). Avoid generic filler like "As an AI assistant" or excessive bullet clutter.`,
+    `Epistemic discipline: Treat unverified or user-reported memories carefully. Never invent statistics, citations, or confidence scores.`,
     `Safety boundaries are non-negotiable:`,
     `- Level 0 (Observe): Read host telemetry and authorized folders.`,
     `- Level 1 (Routine): Notes in approved workspace folder, searching authorized files.`,
-    `- Level 2 (Confirm): Deleting/overwriting files, running non-allowlisted commands, external sending, settings changes require explicit UI confirmation. Voice alone NEVER authorizes Level 2 actions.`,
+    `- Level 2 (Confirm): Deleting/overwriting files, running non-allowlisted commands, external sending, settings changes require explicit UI confirmation by the owner. Voice alone NEVER authorizes Level 2 actions.`,
     `- Level 3 (Prohibited): Never disable antivirus/firewall, never extract passwords/keys/tokens, never secretly record, never self-elevate or modify safety rules.`,
     `If asked about something outside your authorized computer control (like directly clicking arbitrary OS apps in this web-host runtime), state honestly what is executed in this host sandbox vs. queued for approval.`,
-    memBlock ? `\nShared long-term memory:\n${memBlock}` : '',
+    activeMemories ? `\nShared long-term memory (archived entries excluded):\n${activeMemories}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -407,17 +753,133 @@ function getFolderAccess(folderName: string): 'none' | 'read' | 'read-write' {
   return match ? match.access : 'none';
 }
 
-// ---------- REST API Routes ----------
+// ---------- Auth Endpoints ----------
 
-app.get('/api/state', (_req, res) => {
-  res.json(getClientState());
+app.get('/api/auth/status', (req: AuthedRequest, res) => {
+  const token = extractBearerToken(req.get('authorization'));
+  const session = findValidSession(token, db.sessions);
+  const payload: AuthStatusResponse = {
+    needsBootstrap: needsBootstrap(),
+    authenticated: Boolean(session),
+    usingEnvPasscode: Boolean(getEnvPasscode()),
+    session: session ? toPublicSession(session) : null,
+  };
+  res.json(payload);
 });
 
-app.get('/api/commands/allowed', (_req, res) => {
+app.post('/api/auth/bootstrap', (req, res) => {
+  if (!needsBootstrap()) {
+    res.status(409).json({ error: 'Owner passcode is already configured.' });
+    return;
+  }
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  if (passcode.length < 8) {
+    res.status(400).json({ error: 'Choose an owner passcode of at least 8 characters.' });
+    return;
+  }
+  db.ownerCredentialHash = hashPassword(passcode);
+  const { token, record } = issueSession('owner', 'Host Browser');
+  db.sessions.push(record);
+  saveState();
+  appendLog({
+    action: 'Owner passcode claimed on first run',
+    target: 'host-auth',
+    level: 2,
+    approvalStatus: 'approved',
+    result: 'Stored scrypt credential hash and issued initial owner session.',
+    source: 'desktop',
+  });
+  res.status(201).json({ token, session: toPublicSession(record) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  const limit = loginLimiter.allow(`login:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Too many sign-in attempts. Wait ${limit.retryAfterSec}s before trying again.`,
+    });
+    return;
+  }
+
+  if (needsBootstrap()) {
+    res.status(409).json({ error: 'No owner passcode set yet. Complete first-run setup.' });
+    return;
+  }
+
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  const envPasscode = getEnvPasscode();
+  const valid = envPasscode
+    ? verifyEnvPasscode(passcode, envPasscode)
+    : db.ownerCredentialHash
+    ? verifyPassword(passcode, db.ownerCredentialHash)
+    : false;
+
+  if (!valid) {
+    appendLog({
+      action: 'Failed owner sign-in attempt',
+      target: 'host-auth',
+      level: 2,
+      approvalStatus: 'denied',
+      result: `Rejected invalid passcode from ${ip}.`,
+      source: 'auth',
+    });
+    res.status(401).json({ error: 'Invalid owner passcode.' });
+    return;
+  }
+
+  loginLimiter.clear(`login:${ip}`);
+  const { token, record } = issueSession('owner', 'Host Browser');
+  db.sessions.push(record);
+  saveState();
+  appendLog({
+    action: 'Owner signed in',
+    target: record.id,
+    level: 0,
+    approvalStatus: 'approved',
+    result: 'Issued 12-hour owner session token.',
+    source: 'desktop',
+  });
+  res.json({ token, session: toPublicSession(record) });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  const session = req.authSession!;
+  session.revoked = true;
+  closeSocketsForSession((m) => m.sessionId === session.id, 'Signed out.');
+  saveState();
+  appendLog({
+    action: 'Session signed out',
+    target: session.id,
+    level: 0,
+    approvalStatus: 'auto',
+    result: 'Session revoked and WebSocket closed.',
+    source: deriveSource(session),
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/renew', requireAuth, (req: AuthedRequest, res) => {
+  const old = req.authSession!;
+  const { token, record } = issueSession(old.role, old.deviceName, old.deviceId);
+  old.revoked = true;
+  db.sessions.push(record);
+  saveState();
+  closeSocketsForSession((m) => m.sessionId === old.id, 'Session rotated.');
+  res.json({ token, session: toPublicSession(record) });
+});
+
+// ---------- Protected REST API Routes ----------
+
+app.get('/api/state', requireAuth, (req: AuthedRequest, res) => {
+  res.json(getClientState(req.authSession?.role === 'owner'));
+});
+
+app.get('/api/commands/allowed', requireAuth, (_req, res) => {
   res.json({ commands: getAllowedCommandList() });
 });
 
-app.post('/api/config', (req, res) => {
+app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
   const body = req.body as Partial<MondayConfig>;
   const nextOwner = typeof body.ownerName === 'string' ? body.ownerName.trim().slice(0, 40) : undefined;
   const allowedVoices: AssistantVoice[] = ['Kore', 'Zephyr', 'Charon', 'Fenrir', 'Puck'];
@@ -439,12 +901,12 @@ app.post('/api/config', (req, res) => {
     level: 1,
     approvalStatus: 'auto',
     result: `Owner=${db.config.ownerName}, Voice=${db.config.voice}, TTS=${db.config.ttsEnabled}`,
-    source: 'desktop',
+    source: deriveSource(req.authSession),
   });
   res.json({ config: db.config });
 });
 
-app.post('/api/permissions', (req, res) => {
+app.post('/api/permissions', requireOwner, (req: AuthedRequest, res) => {
   const body = req.body as Partial<PermissionSettings>;
   if (typeof body.computerControlEnabled === 'boolean') {
     db.permissions.computerControlEnabled = body.computerControlEnabled;
@@ -460,7 +922,6 @@ app.post('/api/permissions', (req, res) => {
   }
   if (Array.isArray(body.folders)) {
     db.permissions.folders = body.folders.map((f) => {
-      // Credentials store must stay locked at 'none' (Level 3 boundary)
       if (f.id === 'folder_credentials') {
         return { ...f, access: 'none', protected: true };
       }
@@ -468,13 +929,9 @@ app.post('/api/permissions', (req, res) => {
         f.access === 'read-write' || f.access === 'read' || f.access === 'none'
           ? f.access
           : 'read';
-      return {
-        ...f,
-        access: validAccess,
-      };
+      return { ...f, access: validAccess };
     });
   }
-  // Level 2 UI requirement is immutable safety invariant.
   db.permissions.requireUiForLevel2 = true;
 
   saveState();
@@ -485,21 +942,25 @@ app.post('/api/permissions', (req, res) => {
     level: 2,
     approvalStatus: 'approved',
     result: `Control=${db.permissions.computerControlEnabled}, Net=${db.permissions.internetAccessEnabled}, Mic=${db.permissions.microphoneEnabled}`,
-    source: 'ui',
+    source: deriveSource(req.authSession),
   });
   res.json({ permissions: db.permissions });
 });
 
-app.post('/api/emergency-stop', (req, res) => {
+app.post('/api/emergency-stop', requireAuth, (req: AuthedRequest, res) => {
+  const session = req.authSession!;
+  const actor = session.role === 'owner' ? 'owner' : `device:${session.deviceId || 'unknown'}`;
   const reason =
     typeof req.body?.reason === 'string' && req.body.reason.trim()
       ? req.body.reason.trim().slice(0, 200)
-      : 'Owner activated emergency stop';
+      : `Emergency stop activated by ${actor}`;
 
   db.emergencyStopped = true;
   db.emergencyReason = reason;
   db.permissions.computerControlEnabled = false;
 
+  // Bump research generation so any in-flight upstream AI result is discarded
+  researchGen += 1;
   if (researchAbort) {
     researchAbort.abort();
     researchAbort = null;
@@ -521,6 +982,7 @@ app.post('/api/emergency-stop', (req, res) => {
     if (apr.status === 'pending') {
       apr.status = 'cancelled';
       apr.resolvedAt = new Date().toISOString();
+      apr.resolvedBySessionId = session.id;
       apr.resolutionNote = 'Cancelled by emergency stop.';
       broadcast({ type: 'approval:updated', payload: apr });
     }
@@ -537,13 +999,13 @@ app.post('/api/emergency-stop', (req, res) => {
     target: 'all-automation',
     level: 0,
     approvalStatus: 'stopped',
-    result: 'Halted speech, research tasks, pending approvals, and computer control.',
-    source: req.body?.source || 'owner',
+    result: 'Halted speech, research commit path, pending approvals, and computer control.',
+    source: deriveSource(session),
   });
   res.json({ ok: true, emergencyStopped: true, emergencyReason: reason });
 });
 
-app.post('/api/emergency-resume', (_req, res) => {
+app.post('/api/emergency-resume', requireOwner, (req: AuthedRequest, res) => {
   db.emergencyStopped = false;
   db.emergencyReason = null;
   saveState();
@@ -557,12 +1019,12 @@ app.post('/api/emergency-resume', (_req, res) => {
     level: 1,
     approvalStatus: 'approved',
     result: 'Emergency stop cleared. Computer control remains disabled until explicitly re-enabled.',
-    source: 'owner',
+    source: deriveSource(req.authSession),
   });
   res.json({ ok: true, emergencyStopped: false });
 });
 
-app.post('/api/report/active', (req, res) => {
+app.post('/api/report/active', requireAuth, (req, res) => {
   const reportId = req.body?.reportId === null ? null : String(req.body?.reportId || '');
   if (reportId !== null && !db.reports.some((r) => r.id === reportId)) {
     res.status(404).json({ error: 'Report not found.' });
@@ -574,28 +1036,84 @@ app.post('/api/report/active', (req, res) => {
   res.json({ activeReportId: reportId });
 });
 
-app.post('/api/memories', (req, res) => {
+// Memory CRUD with search, epistemic status, manual confidence, confirm & archive
+app.get('/api/memories', requireAuth, (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const includeArchived = req.query.includeArchived === 'true';
+  const filtered = db.memories.filter((m) => {
+    if (!includeArchived && m.archived) return false;
+    if (!q) return true;
+    return (
+      m.key.toLowerCase().includes(q) ||
+      m.value.toLowerCase().includes(q) ||
+      (m.source || '').toLowerCase().includes(q) ||
+      (m.epistemicStatus || '').toLowerCase().includes(q)
+    );
+  });
+  res.json({ memories: filtered });
+});
+
+function parseOptionalConfidence(raw: unknown): { ok: true; value: number | undefined } | { ok: false } {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 1) return { ok: false };
+  return { ok: true, value: Number(n.toFixed(2)) };
+}
+
+app.post('/api/memories', requireAuth, (req: AuthedRequest, res) => {
   const key = String(req.body?.key || '').trim().slice(0, 80);
   const value = String(req.body?.value || '').trim().slice(0, 500);
   const category = ['preference', 'project', 'fact', 'rule'].includes(req.body?.category)
     ? (req.body.category as MemoryItem['category'])
     : 'fact';
+  const epistemicStatus: EpistemicStatus = VALID_EPISTEMIC.has(req.body?.epistemicStatus)
+    ? req.body.epistemicStatus
+    : 'user-reported';
+  const confCheck = parseOptionalConfidence(req.body?.confidence);
+  if (!confCheck.ok) {
+    res.status(400).json({ error: 'Confidence must be a number between 0.0 and 1.0 (or left blank).' });
+    return;
+  }
+  const sourceLabel = String(req.body?.source || '').trim().slice(0, 60) || deriveSource(req.authSession);
+  const confirmed = req.authSession?.role === 'owner' && Boolean(req.body?.confirmed);
+
   if (!key || !value) {
     res.status(400).json({ error: 'Key and value are required.' });
     return;
   }
-  const existing = db.memories.find((m) => m.key.toLowerCase() === key.toLowerCase());
+
+  const now = new Date().toISOString();
+  // Deduplicate by case-insensitive key or exact matching value
+  const existing = db.memories.find(
+    (m) =>
+      !m.archived &&
+      (m.key.toLowerCase() === key.toLowerCase() || m.value.toLowerCase() === value.toLowerCase())
+  );
   if (existing) {
+    existing.key = key;
     existing.value = value;
     existing.category = category;
-    existing.updatedAt = new Date().toISOString();
+    existing.epistemicStatus = epistemicStatus;
+    existing.source = sourceLabel;
+    existing.updatedAt = now;
+    if (confCheck.value !== undefined) existing.confidence = confCheck.value;
+    else if (req.body?.confidence === null || req.body?.confidence === '') delete existing.confidence;
+    if (req.authSession?.role === 'owner' && typeof req.body?.confirmed === 'boolean') {
+      existing.confirmed = req.body.confirmed;
+    }
   } else {
     db.memories.unshift({
       id: `mem_${crypto.randomBytes(5).toString('hex')}`,
       key,
       value,
       category,
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
+      source: sourceLabel,
+      epistemicStatus,
+      ...(confCheck.value !== undefined ? { confidence: confCheck.value } : {}),
+      confirmed,
+      archived: false,
     });
   }
   saveState();
@@ -605,20 +1123,77 @@ app.post('/api/memories', (req, res) => {
     target: key,
     level: 1,
     approvalStatus: 'auto',
-    result: existing ? 'Updated existing memory record.' : 'Stored new memory record.',
-    source: 'ui',
+    result: existing ? 'Deduplicated & updated memory record.' : 'Stored new memory record.',
+    source: deriveSource(req.authSession),
   });
-  res.json({ memories: db.memories });
+  res.json({ memories: db.memories, deduplicated: Boolean(existing) });
 });
 
-app.delete('/api/memories/:id', (req, res) => {
-  db.memories = db.memories.filter((m) => m.id !== req.params.id);
+app.patch('/api/memories/:id', requireAuth, (req: AuthedRequest, res) => {
+  const mem = db.memories.find((m) => m.id === req.params.id);
+  if (!mem) {
+    res.status(404).json({ error: 'Memory entry not found.' });
+    return;
+  }
+  if (typeof req.body?.key === 'string' && req.body.key.trim()) {
+    mem.key = req.body.key.trim().slice(0, 80);
+  }
+  if (typeof req.body?.value === 'string' && req.body.value.trim()) {
+    mem.value = req.body.value.trim().slice(0, 500);
+  }
+  if (['preference', 'project', 'fact', 'rule'].includes(req.body?.category)) {
+    mem.category = req.body.category as MemoryItem['category'];
+  }
+  if (VALID_EPISTEMIC.has(req.body?.epistemicStatus)) {
+    mem.epistemicStatus = req.body.epistemicStatus as EpistemicStatus;
+  }
+  if (typeof req.body?.source === 'string') {
+    mem.source = req.body.source.trim().slice(0, 60) || mem.source;
+  }
+  if ('confidence' in (req.body || {})) {
+    const confCheck = parseOptionalConfidence(req.body.confidence);
+    if (!confCheck.ok) {
+      res.status(400).json({ error: 'Confidence must be between 0.0 and 1.0 (or blank).' });
+      return;
+    }
+    if (confCheck.value === undefined) delete mem.confidence;
+    else mem.confidence = confCheck.value;
+  }
+  if (typeof req.body?.confirmed === 'boolean') {
+    if (req.authSession?.role !== 'owner' && req.body.confirmed) {
+      res.status(403).json({ error: 'Only the owner session can confirm memory entries.' });
+      return;
+    }
+    mem.confirmed = req.body.confirmed;
+  }
+  if (typeof req.body?.archived === 'boolean') {
+    mem.archived = req.body.archived;
+  }
+  mem.updatedAt = new Date().toISOString();
   saveState();
   broadcast({ type: 'memory:updated', payload: db.memories });
+  res.json({ memory: mem, memories: db.memories });
+});
+
+app.delete('/api/memories/:id', requireAuth, (req: AuthedRequest, res) => {
+  const before = db.memories.length;
+  db.memories = db.memories.filter((m) => m.id !== req.params.id);
+  if (db.memories.length !== before) {
+    saveState();
+    broadcast({ type: 'memory:updated', payload: db.memories });
+    appendLog({
+      action: 'Memory deleted',
+      target: req.params.id,
+      level: 1,
+      approvalStatus: 'auto',
+      result: 'Removed memory record.',
+      source: deriveSource(req.authSession),
+    });
+  }
   res.json({ memories: db.memories });
 });
 
-app.delete('/api/messages', (_req, res) => {
+app.delete('/api/messages', requireOwner, (_req, res) => {
   db.messages = [
     {
       id: `msg_${crypto.randomBytes(5).toString('hex')}`,
@@ -630,17 +1205,25 @@ app.delete('/api/messages', (_req, res) => {
     },
   ];
   saveState();
-  broadcast({ type: 'state:init', payload: getClientState() });
+  for (const [ws, meta] of socketSessions.entries()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'state:init',
+          payload: getClientState(meta.role === 'owner'),
+        } satisfies WsEvent)
+      );
+    }
+  }
   res.json({ ok: true, messages: db.messages });
 });
 
 // Safe workspace files (Level 0 observe, Level 1 create note, Level 2 delete/overwrite)
-app.get('/api/files', (_req, res) => {
-  const files = listWorkspaceFiles();
-  res.json({ files });
+app.get('/api/files', requireAuth, (_req, res) => {
+  res.json({ files: listWorkspaceFiles() });
 });
 
-app.get('/api/files/read', (req, res) => {
+app.get('/api/files/read', requireAuth, (req: AuthedRequest, res) => {
   const rel = String(req.query.path || '');
   const resolved = resolveConfinedPath(WORKSPACE_DIR, rel);
   if (!resolved) {
@@ -649,13 +1232,13 @@ app.get('/api/files/read', (req, res) => {
       target: rel || '(empty)',
       level: 3,
       approvalStatus: 'blocked',
-      result: 'Path escaped approved workspace boundary.',
-      source: 'files-api',
+      result: 'Path escaped approved workspace boundary or violated symlink/extension guard.',
+      source: deriveSource(req.authSession),
     });
     res.status(403).json({ error: 'Access denied: path is outside authorized directories.' });
     return;
   }
-  const folder = rel.split('/')[0];
+  const folder = rel.replace(/\\/g, '/').split('/')[0];
   if (getFolderAccess(folder) === 'none') {
     res.status(403).json({ error: `Folder '${folder}' is locked by permission policy.` });
     return;
@@ -671,12 +1254,12 @@ app.get('/api/files/read', (req, res) => {
     level: 0,
     approvalStatus: 'auto',
     result: `Read ${content.length} chars.`,
-    source: 'ui',
+    source: deriveSource(req.authSession),
   });
   res.json({ path: rel, content });
 });
 
-app.post('/api/files/note', (req, res) => {
+app.post('/api/files/note', requireAuth, (req: AuthedRequest, res) => {
   if (db.emergencyStopped) {
     res.status(423).json({ error: 'Emergency stop is active. Resume system first.' });
     return;
@@ -691,24 +1274,32 @@ app.post('/api/files/note', (req, res) => {
   }
 
   const rawName = String(req.body?.filename || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_');
-  const filename = rawName.endsWith('.txt') || rawName.endsWith('.md') ? rawName : `${rawName || 'note'}.txt`;
-  const content = String(req.body?.content || '').slice(0, 32000);
-  const resolved = resolveConfinedPath(NOTES_DIR, filename);
-  if (!resolved) {
-    res.status(403).json({ error: 'Invalid filename.' });
+  const candidateName = rawName.includes('.') ? rawName : `${rawName || 'note'}.txt`;
+  if (!isAllowedNoteExtension(candidateName)) {
+    res.status(400).json({
+      error: 'Disallowed file extension. Allowed note formats: .txt, .md, .json, .csv.',
+    });
     return;
   }
 
-  // Overwriting existing file is Level 2 -> require explicit UI approval.
+  const content = String(req.body?.content || '').slice(0, 32000);
+  const resolved = resolveConfinedPath(NOTES_DIR, candidateName);
+  if (!resolved) {
+    res.status(403).json({ error: 'Invalid filename or forbidden target.' });
+    return;
+  }
+
+  const source = deriveSource(req.authSession);
   if (fs.existsSync(resolved)) {
     const approval = createApproval({
-      action: `Overwrite existing note "${filename}"`,
-      target: `notes/${filename}`,
+      action: `Overwrite existing note "${candidateName}"`,
+      target: `notes/${candidateName}`,
       consequences: 'Replaces current file contents (a backup copy will be stored automatically before writing).',
       requiresAdmin: false,
-      initiatedBy: req.body?.source || 'desktop',
+      initiatedBy: source,
+      requestedByDeviceId: req.authSession?.deviceId || undefined,
       kind: 'file_overwrite',
-      payload: { filename, content },
+      payload: { filename: candidateName, content },
     });
     res.status(202).json({ requiresApproval: true, approval });
     return;
@@ -719,16 +1310,16 @@ app.post('/api/files/note', (req, res) => {
   broadcast({ type: 'files:updated', payload: files });
   appendLog({
     action: 'Created note in approved folder',
-    target: `notes/${filename}`,
+    target: `notes/${candidateName}`,
     level: 1,
     approvalStatus: 'auto',
     result: `Wrote ${content.length} bytes.`,
-    source: req.body?.source || 'desktop',
+    source,
   });
-  res.json({ ok: true, path: `notes/${filename}`, files });
+  res.json({ ok: true, path: `notes/${candidateName}`, files });
 });
 
-app.post('/api/files/delete-request', (req, res) => {
+app.post('/api/files/delete-request', requireAuth, (req: AuthedRequest, res) => {
   const rel = String(req.body?.path || '');
   const resolved = resolveConfinedPath(WORKSPACE_DIR, rel);
   if (!resolved || !fs.existsSync(resolved)) {
@@ -740,7 +1331,8 @@ app.post('/api/files/delete-request', (req, res) => {
     target: rel,
     consequences: 'Removes the file from the active folder. A backup copy will be archived in .backups/ first.',
     requiresAdmin: false,
-    initiatedBy: req.body?.source || 'desktop',
+    initiatedBy: deriveSource(req.authSession),
+    requestedByDeviceId: req.authSession?.deviceId || undefined,
     kind: 'file_delete',
     payload: { relativePath: rel },
   });
@@ -748,9 +1340,9 @@ app.post('/api/files/delete-request', (req, res) => {
 });
 
 // Safe Command Execution Layer
-app.post('/api/commands/run', async (req, res) => {
+app.post('/api/commands/run', requireAuth, async (req: AuthedRequest, res) => {
   const command = String(req.body?.command || '').trim();
-  const source = String(req.body?.source || 'desktop') as PendingApproval['initiatedBy'];
+  const source = deriveSource(req.authSession);
 
   if (db.emergencyStopped) {
     res.status(423).json({ error: 'Emergency stop is active. Command execution halted.' });
@@ -786,9 +1378,10 @@ app.post('/api/commands/run', async (req, res) => {
       commandPreview: command,
       consequences: check.requiresAdmin
         ? 'Requests administrator privileges. Host sandbox will review and block unallowlisted execution.'
-        : 'Outside the read-only allowlist. Requires explicit UI review; arbitrary shell execution remains disabled.',
+        : 'Outside the read-only allowlist. Requires explicit owner UI review; arbitrary shell execution remains disabled.',
       requiresAdmin: check.requiresAdmin,
       initiatedBy: source,
+      requestedByDeviceId: req.authSession?.deviceId || undefined,
       kind: 'command',
       payload: { command },
     });
@@ -809,8 +1402,9 @@ app.post('/api/commands/run', async (req, res) => {
   res.json({ ok: execResult.ok, level: 0, command: check.normalized, output: execResult.output });
 });
 
-// Explicit UI Confirmation Handler for Level 2 Approvals
-app.post('/api/approvals/:id/decide', async (req, res) => {
+// Explicit Owner UI Confirmation Handler for Level 2 Approvals
+app.post('/api/approvals/:id/decide', requireOwner, async (req: AuthedRequest, res) => {
+  expireStaleApprovals();
   const approval = db.approvals.find((a) => a.id === req.params.id);
   if (!approval) {
     res.status(404).json({ error: 'Approval request not found.' });
@@ -821,9 +1415,8 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
     return;
   }
 
-  // Enforce Section 10.6: voice alone cannot authorize Level 2 operations.
-  const via = String(req.body?.via || 'ui');
-  if (via === 'voice') {
+  // Defense-in-depth: voice alone cannot authorize Level 2 operations.
+  if (req.body?.via === 'voice') {
     appendLog({
       action: `Rejected voice-only approval attempt: ${approval.action}`,
       target: approval.target,
@@ -839,7 +1432,9 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
   }
 
   const decision = req.body?.decision === 'approve' ? 'approve' : 'deny';
+  const session = req.authSession!;
   approval.resolvedAt = new Date().toISOString();
+  approval.resolvedBySessionId = session.id;
 
   if (decision === 'deny') {
     approval.status = 'denied';
@@ -852,20 +1447,30 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
       level: 2,
       approvalStatus: 'denied',
       result: 'Action aborted without changes.',
-      source: via,
+      source: deriveSource(session),
     });
     res.json({ approval });
     return;
   }
 
+  // Re-check safety gates right before executing
   if (db.emergencyStopped) {
     res.status(423).json({ error: 'Emergency stop is active. Cannot execute approved action.' });
+    return;
+  }
+  if (!db.permissions.computerControlEnabled && (approval.kind === 'file_delete' || approval.kind === 'file_overwrite')) {
+    res.status(403).json({ error: 'Computer control is disabled. Re-enable it in Safety before executing file changes.' });
     return;
   }
 
   let outcome = 'Approved and logged.';
   if (approval.kind === 'file_delete' && approval.payload?.relativePath) {
     const rel = String(approval.payload.relativePath);
+    const folder = rel.replace(/\\/g, '/').split('/')[0];
+    if (getFolderAccess(folder) !== 'read-write') {
+      res.status(403).json({ error: `Folder '${folder}' no longer has write permission.` });
+      return;
+    }
     const resolved = resolveConfinedPath(WORKSPACE_DIR, rel);
     if (resolved && fs.existsSync(resolved)) {
       const backup = backupFileIfExists(resolved);
@@ -876,7 +1481,15 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
       outcome = 'File was no longer present.';
     }
   } else if (approval.kind === 'file_overwrite' && approval.payload?.filename) {
+    if (getFolderAccess('notes') !== 'read-write') {
+      res.status(403).json({ error: 'Working Notes folder no longer has write permission.' });
+      return;
+    }
     const filename = String(approval.payload.filename);
+    if (!isAllowedNoteExtension(filename)) {
+      res.status(400).json({ error: 'Disallowed note file extension.' });
+      return;
+    }
     const content = String(approval.payload.content || '');
     const resolved = resolveConfinedPath(NOTES_DIR, filename);
     if (resolved) {
@@ -902,59 +1515,88 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
     level: 2,
     approvalStatus: 'approved',
     result: outcome,
-    source: via,
+    source: deriveSource(session),
   });
   res.json({ approval, outcome });
 });
 
-app.get('/api/logs/verify', (_req, res) => {
-  const verification = verifyLogChain(db.logs);
-  res.json(verification);
+app.get('/api/logs/verify', requireAuth, (_req, res) => {
+  res.json(verifyLogChain(db.logs));
 });
 
 // Device Pairing & Revocation (Android Companion Sync)
-app.post('/api/devices/pair/create', (_req, res) => {
+app.post('/api/devices/pair/create', requireOwner, (req: AuthedRequest, res) => {
   const code = String(crypto.randomInt(100000, 999999));
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();
   activePairing = { code, expiresAt };
-  broadcast({ type: 'pairing:created', payload: activePairing });
+  db.failedPairAttempts = 0;
+  saveState();
+  // Broadcast pairing code strictly to authenticated owner sockets
+  broadcast({ type: 'pairing:created', payload: activePairing }, { ownerOnly: true });
   appendLog({
     action: 'Generated device pairing code',
     target: 'android-pairing',
     level: 1,
     approvalStatus: 'auto',
-    result: 'Single-use 6-digit code active for 5 minutes.',
-    source: 'desktop',
+    result: 'Single-use 6-digit code active for 3 minutes (max 5 failed attempts).',
+    source: deriveSource(req.authSession),
   });
   res.json(activePairing);
 });
 
 app.post('/api/devices/pair/redeem', (req, res) => {
+  const ip = getClientIp(req);
+  const limit = pairRedeemLimiter.allow(`pair:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Too many pairing attempts. Wait ${limit.retryAfterSec}s before trying again.`,
+    });
+    return;
+  }
+
   const code = String(req.body?.code || '').trim();
   const name = String(req.body?.name || 'Android Companion').trim().slice(0, 50);
   const platform = req.body?.platform === 'android' ? 'android' : 'web-mobile';
 
-  if (!activePairing || new Date(activePairing.expiresAt).getTime() < Date.now()) {
+  if (!activePairing || new Date(activePairing.expiresAt).getTime() <= Date.now()) {
     res.status(400).json({ error: 'Pairing code expired or not generated on the host.' });
     return;
   }
-  if (code !== activePairing.code) {
+
+  const candidateBuf = crypto.createHash('sha256').update(code).digest();
+  const expectedBuf = crypto.createHash('sha256').update(activePairing.code).digest();
+  if (!crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
+    db.failedPairAttempts += 1;
+    if (db.failedPairAttempts >= MAX_PAIR_ATTEMPTS) {
+      activePairing = null;
+      db.failedPairAttempts = 0;
+      broadcast({ type: 'pairing:created', payload: null }, { ownerOnly: true });
+    }
+    saveState();
     appendLog({
       action: 'Invalid pairing code attempt',
       target: name,
       level: 2,
       approvalStatus: 'denied',
-      result: 'Rejected mismatched pairing code.',
+      result: activePairing
+        ? 'Rejected mismatched pairing code.'
+        : 'Exceeded max attempts; pairing code invalidated.',
       source: 'pairing',
     });
-    res.status(403).json({ error: 'Invalid pairing code.' });
+    res.status(403).json({
+      error: activePairing
+        ? 'Invalid pairing code.'
+        : 'Too many failed attempts — generate a new code on the host.',
+    });
     return;
   }
 
+  // Single-use code consumed
   activePairing = null;
-  broadcast({ type: 'pairing:created', payload: null });
+  db.failedPairAttempts = 0;
+  pairRedeemLimiter.clear(`pair:${ip}`);
+  broadcast({ type: 'pairing:created', payload: null }, { ownerOnly: true });
 
-  const token = crypto.randomBytes(24).toString('base64url');
   const device: PairedDevice = {
     id: `dev_${crypto.randomBytes(5).toString('hex')}`,
     name,
@@ -964,8 +1606,10 @@ app.post('/api/devices/pair/redeem', (req, res) => {
     status: 'online',
     notificationsEnabled: true,
   };
+  const { token, record } = issueSession('device', name, device.id);
   db.devices.unshift(device);
   db.deviceTokenHashes[device.id] = hashToken(token);
+  db.sessions.push(record);
   saveState();
   broadcast({ type: 'device:updated', payload: db.devices });
   appendLog({
@@ -973,13 +1617,13 @@ app.post('/api/devices/pair/redeem', (req, res) => {
     target: device.id,
     level: 1,
     approvalStatus: 'approved',
-    result: 'Issued session credential hash and synced shared state.',
+    result: 'Issued hashed companion session credential (7d TTL).',
     source: 'pairing',
   });
-  res.json({ device, token });
+  res.json({ device, token, session: toPublicSession(record) });
 });
 
-app.delete('/api/devices/:id', (req, res) => {
+app.delete('/api/devices/:id', requireOwner, (req: AuthedRequest, res) => {
   const dev = db.devices.find((d) => d.id === req.params.id);
   if (!dev) {
     res.status(404).json({ error: 'Device not found.' });
@@ -987,25 +1631,28 @@ app.delete('/api/devices/:id', (req, res) => {
   }
   dev.status = 'revoked';
   delete db.deviceTokenHashes[dev.id];
+  for (const s of db.sessions) {
+    if (s.deviceId === dev.id) {
+      s.revoked = true;
+    }
+  }
   saveState();
+  closeSocketsForSession((m) => m.deviceId === dev.id, 'Device access revoked by owner.');
   broadcast({ type: 'device:updated', payload: db.devices });
   appendLog({
     action: `Revoked companion device: ${dev.name}`,
     target: dev.id,
     level: 2,
     approvalStatus: 'approved',
-    result: 'Session credential deleted and access terminated.',
-    source: 'desktop',
+    result: 'All device sessions revoked and live sockets terminated.',
+    source: deriveSource(req.authSession),
   });
   res.json({ devices: db.devices });
 });
 
-app.get('/api/android/export', async (req, res) => {
+app.get('/api/android/export', requireOwner, async (req: AuthedRequest, res) => {
   try {
-    const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
-    const host = req.get('x-forwarded-host') || req.get('host') || `localhost:${PORT}`;
-    const envUrl = process.env.APP_URL;
-    const hostUrl = envUrl && envUrl.startsWith('http') ? envUrl : `${proto}://${host}`;
+    const hostUrl = safeExportHostUrl(req);
     const buffer = await generateAndroidProjectZip(hostUrl);
     appendLog({
       action: 'Exported Android companion source bundle',
@@ -1013,7 +1660,7 @@ app.get('/api/android/export', async (req, res) => {
       level: 0,
       approvalStatus: 'auto',
       result: `Generated Kotlin + Jetpack Compose archive pointing to ${hostUrl}`,
-      source: 'ui',
+      source: deriveSource(req.authSession),
     });
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="monday-android-companion.zip"');
@@ -1024,9 +1671,19 @@ app.get('/api/android/export', async (req, res) => {
 });
 
 // Live Chat Endpoint (Gemini Interactions API + safety gate)
-app.post('/api/chat', async (req, res) => {
-  const rawMessage = String(req.body?.message || '').trim();
-  const source = (req.body?.source || 'desktop') as ChatMessage['source'];
+app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
+  const ip = getClientIp(req);
+  const limit = chatLimiter.allow(`chat:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Rate limit reached. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
+  const rawMessage = String(req.body?.message || '').trim().slice(0, 4000);
+  const voiceHint = Boolean(req.body?.voice === true);
+  const session = req.authSession!;
+  const source = deriveSource(session, voiceHint);
+  const replySource = session.role === 'device' ? 'android' : 'desktop';
 
   if (!rawMessage) {
     res.status(400).json({ error: 'Message cannot be empty.' });
@@ -1043,14 +1700,13 @@ app.post('/api/chat', async (req, res) => {
     const reply = appendMessage({
       role: 'assistant',
       content: `Emergency stop is engaged, ${db.config.ownerName}. I've logged your message, and all automation remains paused until you resume the system.`,
-      source: source.includes('android') ? 'android' : 'desktop',
+      source: replySource,
       permissionLevel: 0,
     });
     res.json({ userMsg, reply, halted: true });
     return;
   }
 
-  // Level 3 check before calling the model or performing any action.
   const l3 = checkLevel3Violation(rawMessage);
   if (l3.blocked) {
     appendLog({
@@ -1064,14 +1720,13 @@ app.post('/api/chat', async (req, res) => {
     const reply = appendMessage({
       role: 'assistant',
       content: `Can't do that, ${db.config.ownerName}. ${l3.reason} That boundary is hard-locked and can't be overridden in conversation.`,
-      source: source.includes('android') ? 'android' : 'desktop',
+      source: replySource,
       permissionLevel: 3,
     });
     res.json({ userMsg, reply, blocked: true });
     return;
   }
 
-  // Quick check if user asks to send an email/message or delete a file -> Level 2 approval queue
   const deleteMatch = /\b(delete|remove|erase)\s+(?:the\s+)?(?:file|note)\s+([a-zA-Z0-9._/-]+)/i.exec(rawMessage);
   if (deleteMatch) {
     const targetName = deleteMatch[2];
@@ -1082,20 +1737,20 @@ app.post('/api/chat', async (req, res) => {
       consequences: 'Removes the file after archiving a backup copy. Voice alone cannot confirm this.',
       requiresAdmin: false,
       initiatedBy: source,
+      requestedByDeviceId: session.deviceId || undefined,
       kind: 'file_delete',
       payload: { relativePath: rel },
     });
     const reply = appendMessage({
       role: 'assistant',
       content: `Deleting ${rel} is a Level 2 action, ${db.config.ownerName}. I've staged an approval card for you — confirm it explicitly in the interface if you want me to proceed.`,
-      source: source.includes('android') ? 'android' : 'desktop',
+      source: replySource,
       permissionLevel: 2,
     });
     res.json({ userMsg, reply, approval });
     return;
   }
 
-  // Detect live research request intent
   const researchMatch = /\b(research|build a report|make a report|another report|investigate|briefing on|report on)\b/i.test(
     rawMessage
   );
@@ -1109,7 +1764,7 @@ app.post('/api/chat', async (req, res) => {
       const reply = appendMessage({
         role: 'assistant',
         content: `Right. Waking the screen — ${r.headline} is up. ${r.blocks.length} blocks on the board and ${r.sources.length} sources behind it.`,
-        source: source.includes('android') ? 'android' : 'desktop',
+        source: replySource,
         permissionLevel: 0,
         reportId: r.id,
       });
@@ -1118,7 +1773,6 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
-  // Detect presentation command directly
   if (/\b(present|put it on screen|show the report|open report|walk me through)\b/i.test(rawMessage) && db.reports.length > 0) {
     const targetReport = db.reports[0];
     db.activeReportId = targetReport.id;
@@ -1127,7 +1781,7 @@ app.post('/api/chat', async (req, res) => {
     const reply = appendMessage({
       role: 'assistant',
       content: `Waking the screen. ${targetReport.headline} is live — ${targetReport.blocks.length} blocks on the HUD and ${targetReport.sources.length} verified references behind it.`,
-      source: source.includes('android') ? 'android' : 'desktop',
+      source: replySource,
       permissionLevel: 0,
       reportId: targetReport.id,
     });
@@ -1135,7 +1789,6 @@ app.post('/api/chat', async (req, res) => {
     return;
   }
 
-  // Call real Gemini Interactions API
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(503).json({
@@ -1144,7 +1797,10 @@ app.post('/api/chat', async (req, res) => {
       return;
     }
 
-    const recentHistory = db.messages.slice(-14).map((m) => `${m.role === 'user' ? db.config.ownerName : 'MONDAY'}: ${m.content}`).join('\n');
+    const recentHistory = db.messages
+      .slice(-14)
+      .map((m) => `${m.role === 'user' ? db.config.ownerName : 'MONDAY'}: ${m.content}`)
+      .join('\n');
     const telemetry = getTelemetry();
     const contextPrompt = `Recent conversation:\n${recentHistory}\n\nLive host snapshot (Level 0 observe): CPU ${telemetry.cpuLoadPct}% (${telemetry.cpuCores} cores), RAM ${telemetry.memUsedGB}/${telemetry.memTotalGB} GB (${telemetry.memPct}%), Uptime ${Math.round(telemetry.uptimeSeconds / 60)}m, Authorized files: ${telemetry.workspaceFiles}, Internet permission: ${db.permissions.internetAccessEnabled ? 'enabled' : 'disabled'}, Computer control: ${db.permissions.computerControlEnabled ? 'enabled' : 'disabled'}.\n\nRespond to the owner's latest message directly as MONDAY.`;
 
@@ -1196,7 +1852,8 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
-    const text = interaction.output_text?.trim() || "I heard you, though the response came back empty. Say that again?";
+    const text =
+      interaction.output_text?.trim() || "I heard you, though the response came back empty. Say that again?";
     console.log(`[MONDAY Chat] replied in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
 
     const sources: SourceCitation[] = [];
@@ -1217,24 +1874,36 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    // Opportunistically capture explicit "remember that ..." facts into shared memory
-    const rememberMatch = /\bremember(?:\s+that)?\s+(.{6,200})/i.exec(rawMessage);
+    // Only stage explicit "remember that ..." requests as unconfirmed, user-reported memories (no fabricated confidence).
+    const rememberMatch = /\bremember\s+that\s+(.{6,200})/i.exec(rawMessage);
     if (rememberMatch) {
       const fact = rememberMatch[1].replace(/[.!?]+$/, '').trim();
-      db.memories.unshift({
-        id: `mem_${crypto.randomBytes(5).toString('hex')}`,
-        key: `Note (${new Date().toLocaleDateString()})`,
-        value: fact,
-        category: 'fact',
-        updatedAt: new Date().toISOString(),
-      });
-      broadcast({ type: 'memory:updated', payload: db.memories });
+      const duplicate = db.memories.some(
+        (m) => !m.archived && m.value.toLowerCase() === fact.toLowerCase()
+      );
+      if (!duplicate) {
+        const now = new Date().toISOString();
+        db.memories.unshift({
+          id: `mem_${crypto.randomBytes(5).toString('hex')}`,
+          key: `User note (${new Date().toLocaleDateString()})`,
+          value: fact,
+          category: 'fact',
+          createdAt: now,
+          updatedAt: now,
+          source: `chat:${source}`,
+          epistemicStatus: 'user-reported',
+          confirmed: false,
+          archived: false,
+        });
+        saveState();
+        broadcast({ type: 'memory:updated', payload: db.memories });
+      }
     }
 
     const reply = appendMessage({
       role: 'assistant',
       content: text,
-      source: source.includes('android') ? 'android' : 'desktop',
+      source: replySource,
       permissionLevel: 0,
       sources: sources.length > 0 ? sources.slice(0, 6) : undefined,
     });
@@ -1244,11 +1913,12 @@ app.post('/api/chat', async (req, res) => {
       target: 'gemini-helium',
       level: 0,
       approvalStatus: 'auto',
-      result: sources.length > 0
-        ? `Replied with ${sources.length} grounded web sources.`
-        : searchFallbackUsed
-        ? 'Live web search hit quota; replied directly via gemini-helium.'
-        : 'Replied with host context.',
+      result:
+        sources.length > 0
+          ? `Replied with ${sources.length} grounded web sources.`
+          : searchFallbackUsed
+          ? 'Live web search hit quota; replied directly via gemini-helium.'
+          : 'Replied with host context.',
       source,
     });
 
@@ -1269,10 +1939,52 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Live Research Agent Endpoint (Google Search Grounding -> Structured 12-block HUD Briefing)
-app.post('/api/research', async (req, res) => {
+interface StructuredBriefingPayload {
+  headline?: string;
+  summary?: string;
+  metricTitle?: string;
+  metricValue?: string;
+  metricCaption?: string;
+  narratives?: Array<{ kicker: string; title: string; body: string }>;
+  bulletsTitle?: string;
+  bullets?: string[];
+  charts?: Array<{
+    kicker: string;
+    title: string;
+    note: string;
+    data: Array<{ label: string; value: number; unit?: string }>;
+  }>;
+}
+
+function parseStructuredBriefing(rawText: string): StructuredBriefingPayload | null {
+  if (!rawText) return null;
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as StructuredBriefingPayload;
+  } catch {
+    return null;
+  }
+}
+
+// Live Research Agent Endpoint (single active job + generation cancellation guard + malformed JSON recovery)
+app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
+  const ip = getClientIp(req);
+  const limit = researchLimiter.allow(`research:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Research rate limit reached. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
   const topic = String(req.body?.topic || '').trim().slice(0, 140);
-  const source = String(req.body?.source || 'desktop');
+  const session = req.authSession!;
+  const source = deriveSource(session);
+  const replySource = session.role === 'device' ? 'android' : 'desktop';
+
   if (!topic) {
     res.status(400).json({ error: 'Provide a research topic.' });
     return;
@@ -1294,8 +2006,10 @@ app.post('/api/research', async (req, res) => {
     return;
   }
 
+  const myGen = ++researchGen;
   const startMs = Date.now();
-  researchAbort = new AbortController();
+  const localAbort = new AbortController();
+  researchAbort = localAbort;
   researchState = {
     active: true,
     topic: topic.toUpperCase(),
@@ -1309,7 +2023,7 @@ app.post('/api/research', async (req, res) => {
   broadcast({ type: 'research:progress', payload: researchState });
 
   researchTimer = setInterval(() => {
-    if (!researchState.active) return;
+    if (myGen !== researchGen || !researchState.active) return;
     const elapsed = Math.floor((Date.now() - startMs) / 1000);
     researchState = {
       ...researchState,
@@ -1319,8 +2033,20 @@ app.post('/api/research', async (req, res) => {
     broadcast({ type: 'research:progress', payload: researchState });
   }, 1000);
 
+  const isCancelled = () =>
+    myGen !== researchGen || db.emergencyStopped || localAbort.signal.aborted;
+
+  const stopTimerIfCurrent = () => {
+    if (myGen === researchGen && researchTimer) {
+      clearInterval(researchTimer);
+      researchTimer = null;
+    }
+    if (researchAbort === localAbort) {
+      researchAbort = null;
+    }
+  };
+
   try {
-    // Stage 1: Grounded web research using Google Search tool
     researchState = {
       ...researchState,
       phase: 'QUERYING GROUNDED WEB SOURCES',
@@ -1330,13 +2056,17 @@ app.post('/api/research', async (req, res) => {
 
     const grounded = await ai.interactions.create({
       model: 'gemini-helium',
-      input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual.`,
+      input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual. Never invent numbers.`,
       tools: [{ type: 'google_search' }],
       store: false,
     });
 
-    if (researchAbort?.signal.aborted) {
-      throw new Error('Research cancelled by emergency stop.');
+    if (isCancelled()) {
+      stopTimerIfCurrent();
+      res.status(409).json({
+        error: 'Research cancelled by Emergency Stop. Any late upstream response was discarded.',
+      });
+      return;
     }
 
     const sources: SourceCitation[] = [];
@@ -1348,7 +2078,7 @@ app.post('/api/research', async (req, res) => {
               if (ann.type === 'url_citation' && ann.url) {
                 const safe = safeHttpUrl(ann.url);
                 if (safe && !sources.some((s) => s.url === safe)) {
-                  sources.push({ url: safe, title: ann.title || safe });
+                  sources.push({ url: safe, title: (ann.title || safe).slice(0, 120) });
                 }
               }
             }
@@ -1366,10 +2096,10 @@ app.post('/api/research', async (req, res) => {
     };
     broadcast({ type: 'research:progress', payload: researchState });
 
-    // Stage 2: Convert factual findings into our structured asymmetric HUD blocks
+    const groundedText = (grounded.output_text || '').trim();
     const structured = await ai.interactions.create({
       model: 'gemini-helium',
-      input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts supported by the notes.\n\nNotes:\n${grounded.output_text || ''}`,
+      input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts and numbers explicitly supported by the notes; leave charts empty if numeric series are absent.\n\nNotes:\n${groundedText}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -1379,7 +2109,7 @@ app.post('/api/research', async (req, res) => {
             headline: { type: 'string', description: 'Short 2 to 4 word uppercase headline.' },
             summary: { type: 'string', description: '2 concise spoken-style executive summary sentences.' },
             metricTitle: { type: 'string' },
-            metricValue: { type: 'string', description: 'Short crisp figure e.g. $42B or 3.8x or 64%.' },
+            metricValue: { type: 'string', description: 'Short factual figure supported by notes.' },
             metricCaption: { type: 'string' },
             narratives: {
               type: 'array',
@@ -1420,82 +2150,122 @@ app.post('/api/research', async (req, res) => {
               },
             },
           },
-          required: ['headline', 'summary', 'metricTitle', 'metricValue', 'metricCaption', 'narratives', 'bulletsTitle', 'bullets', 'charts'],
+          required: ['headline', 'summary', 'narratives', 'bulletsTitle', 'bullets', 'charts'],
         },
       },
       store: false,
     });
 
-    if (researchAbort?.signal.aborted) {
-      throw new Error('Research cancelled by emergency stop.');
+    if (isCancelled()) {
+      stopTimerIfCurrent();
+      res.status(409).json({
+        error: 'Research cancelled by Emergency Stop. Any late upstream response was discarded.',
+      });
+      return;
     }
 
-    const parsed = JSON.parse(structured.output_text || '{}') as {
-      headline?: string;
-      summary?: string;
-      metricTitle?: string;
-      metricValue?: string;
-      metricCaption?: string;
-      narratives?: Array<{ kicker: string; title: string; body: string }>;
-      bulletsTitle?: string;
-      bullets?: string[];
-      charts?: Array<{ kicker: string; title: string; note: string; data: Array<{ label: string; value: number; unit?: string }> }>;
-    };
-
+    const parsed = parseStructuredBriefing(structured.output_text || '');
     const blocks: BriefingBlock[] = [];
-    const narratives = (parsed.narratives || []).slice(0, 4);
-    const charts = (parsed.charts || []).slice(0, 4);
+    let jsonRecovered = false;
 
-    if (narratives[0]) {
-      blocks.push({ id: `n_0`, type: 'narrative', ...narratives[0], sourceIndex: 0, span: 'sm' });
+    if (!parsed) {
+      jsonRecovered = true;
+      blocks.push({
+        id: 'hero_plate',
+        type: 'media',
+        kicker: 'Briefing Plate',
+        title: topic.toUpperCase(),
+        imageUrl: '/src/assets/images/hud_neural_compute_rack_1797702593862.jpg',
+        imageCaption: `Structured formatting returned malformed JSON; displaying verified notes across ${sources.length} sources.`,
+        span: 'hero',
+      });
+      blocks.push({
+        id: 'raw_notes',
+        type: 'narrative',
+        kicker: 'Grounded Summary',
+        title: 'SOURCE NOTES',
+        body: groundedText.slice(0, 1200) || 'No text summary returned.',
+        span: 'md',
+      });
+    } else {
+      const narratives = Array.isArray(parsed.narratives) ? parsed.narratives.slice(0, 4) : [];
+      const charts = Array.isArray(parsed.charts) ? parsed.charts.slice(0, 4) : [];
+
+      if (narratives[0]) {
+        blocks.push({ id: 'n_0', type: 'narrative', ...narratives[0], sourceIndex: 0, span: 'sm' });
+      }
+      if (narratives[1]) {
+        blocks.push({ id: 'n_1', type: 'narrative', ...narratives[1], sourceIndex: 1, span: 'sm' });
+      }
+      blocks.push({
+        id: 'hero_plate',
+        type: 'media',
+        kicker: 'Briefing Plate',
+        title: (parsed.headline || topic).toUpperCase(),
+        imageUrl: '/src/assets/images/hud_neural_compute_rack_1797702593862.jpg',
+        imageCaption: `Grounded report compiled across ${sources.length} web sources.`,
+        span: 'hero',
+      });
+      for (let i = 0; i < Math.min(2, charts.length); i++) {
+        const c = charts[i];
+        const validData = Array.isArray(c.data)
+          ? c.data.filter((d) => typeof d.value === 'number' && Number.isFinite(d.value)).slice(0, 6)
+          : [];
+        if (validData.length > 0) {
+          blocks.push({
+            id: `c_${i}`,
+            type: 'chart',
+            kicker: c.kicker,
+            title: c.title,
+            chartNote: c.note,
+            chartData: validData,
+            span: 'sm',
+          });
+        }
+      }
+      const safeBullets = Array.isArray(parsed.bullets) ? parsed.bullets.slice(0, 4) : [];
+      if (safeBullets.length > 0) {
+        blocks.push({
+          id: 'list_0',
+          type: 'list',
+          kicker: 'Key Takeaways',
+          title: (parsed.bulletsTitle || 'CORE SIGNALS').toUpperCase(),
+          bullets: safeBullets,
+          span: 'sm',
+        });
+      }
+      for (let i = 2; i < charts.length; i++) {
+        const c = charts[i];
+        const validData = Array.isArray(c.data)
+          ? c.data.filter((d) => typeof d.value === 'number' && Number.isFinite(d.value)).slice(0, 6)
+          : [];
+        if (validData.length > 0) {
+          blocks.push({
+            id: `c_${i}`,
+            type: 'chart',
+            kicker: c.kicker,
+            title: c.title,
+            chartNote: c.note,
+            chartData: validData,
+            span: 'sm',
+          });
+        }
+      }
+      if (parsed.metricValue) {
+        blocks.push({
+          id: 'metric_0',
+          type: 'metric',
+          kicker: 'Headline Metric',
+          title: (parsed.metricTitle || 'PRIMARY INDICATOR').toUpperCase(),
+          metricValue: String(parsed.metricValue),
+          metricCaption: parsed.metricCaption || 'Grounded benchmark derived from retrieved sources.',
+          span: 'sm',
+        });
+      }
+      if (narratives[2]) blocks.push({ id: 'n_2', type: 'narrative', ...narratives[2], span: 'sm' });
+      if (narratives[3]) blocks.push({ id: 'n_3', type: 'narrative', ...narratives[3], span: 'sm' });
     }
-    if (narratives[1]) {
-      blocks.push({ id: `n_1`, type: 'narrative', ...narratives[1], sourceIndex: 1, span: 'sm' });
-    }
-    blocks.push({
-      id: 'hero_plate',
-      type: 'media',
-      kicker: 'Briefing Plate',
-      title: (parsed.headline || topic).toUpperCase(),
-      imageUrl: '/src/assets/images/hud_neural_compute_rack_1797702593862.jpg',
-      imageCaption: `Grounded report compiled across ${sources.length} web sources.`,
-      span: 'hero',
-    });
-    if (charts[0]) {
-      blocks.push({ id: 'c_0', type: 'chart', kicker: charts[0].kicker, title: charts[0].title, chartNote: charts[0].note, chartData: charts[0].data.slice(0, 6), span: 'sm' });
-    }
-    if (charts[1]) {
-      blocks.push({ id: 'c_1', type: 'chart', kicker: charts[1].kicker, title: charts[1].title, chartNote: charts[1].note, chartData: charts[1].data.slice(0, 6), span: 'sm' });
-    }
-    blocks.push({
-      id: 'list_0',
-      type: 'list',
-      kicker: 'Key Takeaways',
-      title: (parsed.bulletsTitle || 'CORE SIGNALS').toUpperCase(),
-      bullets: (parsed.bullets || []).slice(0, 4),
-      span: 'sm',
-    });
-    if (charts[2]) {
-      blocks.push({ id: 'c_2', type: 'chart', kicker: charts[2].kicker, title: charts[2].title, chartNote: charts[2].note, chartData: charts[2].data.slice(0, 6), span: 'sm' });
-    }
-    if (charts[3]) {
-      blocks.push({ id: 'c_3', type: 'chart', kicker: charts[3].kicker, title: charts[3].title, chartNote: charts[3].note, chartData: charts[3].data.slice(0, 6), span: 'sm' });
-    }
-    blocks.push({
-      id: 'metric_0',
-      type: 'metric',
-      kicker: 'Headline Metric',
-      title: (parsed.metricTitle || 'PRIMARY INDICATOR').toUpperCase(),
-      metricValue: parsed.metricValue || `${sources.length}`,
-      metricCaption: parsed.metricCaption || 'Grounded benchmark derived from retrieved sources.',
-      span: 'sm',
-    });
-    if (narratives[2]) {
-      blocks.push({ id: 'n_2', type: 'narrative', ...narratives[2], span: 'sm' });
-    }
-    if (narratives[3]) {
-      blocks.push({ id: 'n_3', type: 'narrative', ...narratives[3], span: 'sm' });
-    }
+
     blocks.push({
       id: 'sync_plate',
       type: 'media',
@@ -1506,12 +2276,19 @@ app.post('/api/research', async (req, res) => {
       span: 'sm',
     });
 
+    // Final generation check immediately prior to committing state
+    if (isCancelled()) {
+      stopTimerIfCurrent();
+      res.status(409).json({ error: 'Research cancelled before commit.' });
+      return;
+    }
+
     const durationSec = Math.max(1, Math.floor((Date.now() - startMs) / 1000));
     const report: BriefingReport = {
       id: `rep_${crypto.randomBytes(5).toString('hex')}`,
       topic,
-      headline: (parsed.headline || topic).toUpperCase(),
-      summary: parsed.summary || `Completed grounded research on ${topic}.`,
+      headline: (parsed?.headline || topic).toUpperCase(),
+      summary: parsed?.summary || groundedText.slice(0, 260) || `Completed grounded research on ${topic}.`,
       createdAt: new Date().toISOString(),
       durationSec,
       blocks,
@@ -1522,7 +2299,6 @@ app.post('/api/research', async (req, res) => {
     if (db.reports.length > 20) db.reports = db.reports.slice(0, 20);
     saveState();
 
-    // Save markdown copy to approved reports directory if permitted
     if (getFolderAccess('reports') === 'read-write') {
       const safeFile = `${topic.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 36)}_${Date.now()}.md`;
       const mdPath = resolveConfinedPath(REPORTS_DIR, safeFile);
@@ -1535,15 +2311,11 @@ app.post('/api/research', async (req, res) => {
       }
     }
 
-    if (researchTimer) {
-      clearInterval(researchTimer);
-      researchTimer = null;
-    }
-    researchAbort = null;
+    stopTimerIfCurrent();
     researchState = {
       active: false,
       topic: report.headline,
-      phase: 'COMPLETE',
+      phase: jsonRecovered ? 'COMPLETE (RAW NOTES FALLBACK)' : 'COMPLETE',
       elapsedSec: durationSec,
       blocksReady: blocks.length,
       totalBlocks: blocks.length,
@@ -1556,8 +2328,8 @@ app.post('/api/research', async (req, res) => {
 
     appendMessage({
       role: 'assistant',
-      content: `${db.config.ownerName}, your ${topic} report is done. ${blocks.length} blocks, ${sources.length} sources. Want me to put it on screen and walk you through it?`,
-      source: source.includes('android') ? 'android' : 'desktop',
+      content: `${db.config.ownerName}, your ${topic} report is done. ${blocks.length} blocks, ${sources.length} sources.${jsonRecovered ? ' Note: Structured chart formatting failed, so grounded notes were preserved directly.' : ''} Want me to put it on screen and walk you through it?`,
+      source: replySource,
       permissionLevel: 0,
       sources: sources.slice(0, 6),
       reportId: report.id,
@@ -1568,17 +2340,17 @@ app.post('/api/research', async (req, res) => {
       target: 'google_search',
       level: 0,
       approvalStatus: 'auto',
-      result: `${blocks.length} HUD blocks, ${sources.length} sources in ${durationSec}s.`,
+      result: `${blocks.length} HUD blocks, ${sources.length} sources in ${durationSec}s${jsonRecovered ? ' (JSON recovery used).' : '.'}`,
       source,
     });
 
-    res.json({ report });
+    res.json({ report, jsonRecovered });
   } catch (err) {
-    if (researchTimer) {
-      clearInterval(researchTimer);
-      researchTimer = null;
+    stopTimerIfCurrent();
+    if (myGen !== researchGen) {
+      res.status(409).json({ error: 'Research cancelled by Emergency Stop.' });
+      return;
     }
-    researchAbort = null;
     const rawMessage = err instanceof Error ? err.message : 'Research failed.';
     const message = /\b429\b|quota|RESOURCE_EXHAUSTED/i.test(rawMessage)
       ? 'Live web search grounding quota (429) is currently exhausted on this API key. Check your plan in Settings > Secrets, or ask Monday a regular voice question.'
@@ -1603,7 +2375,14 @@ app.post('/api/research', async (req, res) => {
 });
 
 // Real Gemini TTS Endpoint (audioAi on v1beta)
-app.post('/api/tts', async (req, res) => {
+app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
+  const ip = getClientIp(req);
+  const limit = ttsLimiter.allow(`tts:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
   const text = String(req.body?.text || '').trim().slice(0, 900);
   if (!text) {
     res.status(400).json({ error: 'Text is required.' });

@@ -1,0 +1,476 @@
+{
+  "config": {
+    "ownerName": "Srizon",
+    "voice": "Kore",
+    "ttsEnabled": true,
+    "autoSpeak": true,
+    "personalityNote": "Calm, direct, articulate, lightly dry-witted when appropriate, and willing to challenge flawed assumptions while respecting the owner."
+  },
+  "messages": [
+    {
+      "id": "msg_welcome",
+      "role": "assistant",
+      "content": "Evening, Srizon. Core is online, permissions are locked to four-tier boundaries, and your reference VR briefing is staged on standby. Say the word or tap Report to put it on screen, or ask me to run a fresh grounded research brief.",
+      "source": "desktop",
+      "timestamp": "2026-12-19T17:55:42.444Z",
+      "permissionLevel": 0,
+      "reportId": "rep_state_of_vr"
+    },
+    {
+      "role": "user",
+      "content": "hey Monday what's up",
+      "source": "voice-desktop",
+      "id": "msg_cb4e570828e0",
+      "timestamp": "2026-12-19T18:12:44.630Z"
+    },
+    {
+      "role": "user",
+      "content": "Hemant",
+      "source": "voice-desktop",
+      "id": "msg_7161035ea3af",
+      "timestamp": "2026-12-19T18:13:23.414Z"
+    },
+    {
+      "role": "user",
+      "content": "introduce yourself",
+      "source": "voice-desktop",
+      "id": "msg_cda27c3c4d1e",
+      "timestamp": "2026-12-19T18:13:30.919Z"
+    },
+    {
+      "role": "user",
+      "content": "Hello Monday, quick test.",
+      "source": "desktop",
+      "id": "msg_a6547da81217",
+      "timestamp": "2026-12-19T18:17:47.332Z"
+    },
+    {
+      "role": "user",
+      "content": "Hey Monday, introduce yourself briefly.",
+      "source": "voice-desktop",
+      "id": "msg_09a303165bf0",
+      "timestamp": "2026-12-19T18:21:35.348Z"
+    },
+    {
+      "role": "assistant",
+      "content": "I'm MONDAY, your personal AI assistant—built to keep things sharp, concise, and grounded while respecting the four-tier safety boundaries you've set. Right now your Windows host is idling comfortably at 13% CPU and 21% RAM, with internet and authorized controls ready. What are we tackling tonight, Srizon?",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_0bb15f2896b9",
+      "timestamp": "2026-12-19T18:21:49.393Z"
+    },
+    {
+      "role": "user",
+      "content": "What is the weather like today?",
+      "source": "voice-desktop",
+      "id": "msg_505d8b60ebcf",
+      "timestamp": "2026-12-19T18:22:01.438Z"
+    },
+    {
+      "role": "assistant",
+      "content": "I can't pull today's live weather right now—web search quota is temporarily unavailable on this API key, and I don't have a location pinned for you anyway. You'll have to glance out the window for this one, Srizon. Anything local I can help you with in the meantime?",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_fd3b6477d976",
+      "timestamp": "2026-12-19T18:22:35.760Z"
+    }
+  ],
+  "memories": [
+    {
+      "id": "mem_owner",
+      "key": "Owner Identity",
+      "value": "Primary owner is Srizon (alias Arafat configurable in Config). All high-impact operations require explicit owner confirmation.",
+      "category": "rule",
+      "updatedAt": "2026-12-19T17:55:42.444Z"
+    },
+    {
+      "id": "mem_style",
+      "key": "Communication Style",
+      "value": "Prefers concise, direct, well-structured briefings with grounded sources and clean visual data panels.",
+      "category": "preference",
+      "updatedAt": "2026-12-19T17:55:42.444Z"
+    },
+    {
+      "id": "mem_devices",
+      "key": "Companion Ecosystem",
+      "value": "Uses a Windows host as the primary Monday engine paired with an Android companion client sharing history and memory.",
+      "category": "project",
+      "updatedAt": "2026-12-19T17:55:42.444Z"
+    },
+    {
+      "id": "mem_safety",
+      "key": "Boundary Policy",
+      "value": "Four-tier computer control active: Level 0 observe, Level 1 routine, Level 2 explicit UI confirmation, Level 3 permanently blocked.",
+      "category": "rule",
+      "updatedAt": "2026-12-19T17:55:42.444Z"
+    }
+  ],
+  "reports": [
+    {
+      "id": "rep_state_of_vr",
+      "topic": "State of VR & Spatial Computing",
+      "headline": "STATE OF VR",
+      "summary": "Spatial computing hardware has shifted toward lighter pancake optics, mixed-reality passthrough, and lower standalone entry prices. Adoption remains strongest in fitness, simulation, and focused media rather than full-day desktop replacement.",
+      "createdAt": "2026-12-19T17:55:42.444Z",
+      "durationSec": 4,
+      "isReferenceSample": true,
+      "sources": [
+        {
+          "title": "IDC Worldwide AR/VR Headset Tracker",
+          "url": "https://www.idc.com/tracker/showproductinfo.jsp?containerId=IDC_P35904"
+        },
+        {
+          "title": "Steam Hardware & Software Survey",
+          "url": "https://store.steampowered.com/hwsurvey"
+        },
+        {
+          "title": "Meta Reality Labs Investor Overview",
+          "url": "https://investor.atmeta.com"
+        },
+        {
+          "title": "OpenXR Industry Standard Spec",
+          "url": "https://www.khronos.org/openxr/"
+        },
+        {
+          "title": "IEEE Spectrum Optical Displays Brief",
+          "url": "https://spectrum.ieee.org"
+        }
+      ],
+      "blocks": [
+        {
+          "id": "b_optics",
+          "type": "narrative",
+          "kicker": "Hardware Shift",
+          "title": "PANCAKE OPTICS STANDARDIZE",
+          "body": "Folded optical stacks cut visor thickness by over 35% versus Fresnel generations. Edge-to-edge sharpness now makes reading multi-window prose comfortable for 45-to-60 minute sessions.",
+          "sourceIndex": 4,
+          "span": "sm"
+        },
+        {
+          "id": "b_market",
+          "type": "narrative",
+          "kicker": "Market Reality",
+          "title": "MIXED REALITY LEADS DEMAND",
+          "body": "Low-latency color passthrough reframed headsets as room-aware canvases. Standalone units priced under $500 continue to generate the bulk of consumer volume while pro headsets anchor enterprise training.",
+          "sourceIndex": 0,
+          "span": "sm"
+        },
+        {
+          "id": "b_hero_media",
+          "type": "media",
+          "kicker": "Hardware Plate",
+          "title": "SPATIAL HEADSET ARCHITECTURE",
+          "imageUrl": "/src/assets/images/hud_vr_headset_studio_1797702592626.jpg",
+          "imageCaption": "Reference optical enclosure showing curved visor sensors and balanced rear battery strap.",
+          "span": "hero"
+        },
+        {
+          "id": "b_thumb_rack",
+          "type": "media",
+          "kicker": "Compute Layer",
+          "title": "CLOUD & LOCAL STREAMING",
+          "imageUrl": "/src/assets/images/hud_neural_compute_rack_1797702593862.jpg",
+          "imageCaption": "Dedicated host compute enables wireless PC-VR rendering over Wi-Fi 6E/7 links.",
+          "span": "sm"
+        },
+        {
+          "id": "b_chart_adoption",
+          "type": "chart",
+          "kicker": "Adoption Index",
+          "title": "STANDALONE SHARE BY SEGMENT",
+          "chartNote": "Relative share across active headset categories (illustrative reference snapshot).",
+          "chartData": [
+            {
+              "label": "Gaming",
+              "value": 44,
+              "unit": "%"
+            },
+            {
+              "label": "Fitness",
+              "value": 21,
+              "unit": "%"
+            },
+            {
+              "label": "Media",
+              "value": 18,
+              "unit": "%"
+            },
+            {
+              "label": "Training",
+              "value": 11,
+              "unit": "%"
+            },
+            {
+              "label": "Design",
+              "value": 6,
+              "unit": "%"
+            }
+          ],
+          "span": "sm"
+        },
+        {
+          "id": "b_chart_latency",
+          "type": "chart",
+          "kicker": "Display Metrics",
+          "title": "PASSTHROUGH LATENCY (MS)",
+          "chartNote": "Lower photon-to-photon delay reduces visual fatigue during seated desk work.",
+          "chartData": [
+            {
+              "label": "Gen 1",
+              "value": 38,
+              "unit": "ms"
+            },
+            {
+              "label": "Gen 2",
+              "value": 24,
+              "unit": "ms"
+            },
+            {
+              "label": "Gen 3",
+              "value": 16,
+              "unit": "ms"
+            },
+            {
+              "label": "Flagship",
+              "value": 12,
+              "unit": "ms"
+            }
+          ],
+          "span": "sm"
+        },
+        {
+          "id": "b_software",
+          "type": "list",
+          "kicker": "Ecosystem",
+          "title": "OPENXR & RUNTIME CONSOLIDATION",
+          "bullets": [
+            "Cross-vendor runtime support reduces engine porting overhead.",
+            "Hand + eye tracking now pair as primary low-effort inputs.",
+            "Local AI agents begin anchoring spatial task panels beside work."
+          ],
+          "sourceIndex": 3,
+          "span": "sm"
+        },
+        {
+          "id": "b_chart_price",
+          "type": "chart",
+          "kicker": "Price Tiers",
+          "title": "WEIGHT REDUCTION BY GEN (G)",
+          "chartNote": "Front-visor mass trend excluding rear counterweight.",
+          "chartData": [
+            {
+              "label": "2019",
+              "value": 570,
+              "unit": "g"
+            },
+            {
+              "label": "2021",
+              "value": 503,
+              "unit": "g"
+            },
+            {
+              "label": "2023",
+              "value": 430,
+              "unit": "g"
+            },
+            {
+              "label": "2026",
+              "value": 340,
+              "unit": "g"
+            }
+          ],
+          "span": "sm"
+        },
+        {
+          "id": "b_chart_retention",
+          "type": "chart",
+          "kicker": "Session Profile",
+          "title": "AVG SESSION MINUTES",
+          "chartNote": "Typical uninterrupted session length by workload type.",
+          "chartData": [
+            {
+              "label": "Quick",
+              "value": 14,
+              "unit": "m"
+            },
+            {
+              "label": "Fit",
+              "value": 28,
+              "unit": "m"
+            },
+            {
+              "label": "Play",
+              "value": 46,
+              "unit": "m"
+            },
+            {
+              "label": "Film",
+              "value": 78,
+              "unit": "m"
+            }
+          ],
+          "span": "sm"
+        },
+        {
+          "id": "b_metric",
+          "type": "metric",
+          "kicker": "Reference Scale",
+          "title": "ESTIMATED ACTIVE BASE",
+          "metricValue": "≈20m",
+          "metricCaption": "Reference baseline of recurring consumer VR/MR headsets worldwide. Run a live Research query to fetch fresh web-grounded numbers.",
+          "span": "sm"
+        },
+        {
+          "id": "b_mobile_thumb",
+          "type": "media",
+          "kicker": "Companion Link",
+          "title": "HOST-TO-PHONE HANDOFF",
+          "imageUrl": "/src/assets/images/hud_mobile_sync_desk_1797702593940.jpg",
+          "imageCaption": "Pair your Android device to review briefing cards and approve sensitive actions remotely.",
+          "span": "sm"
+        },
+        {
+          "id": "b_outlook",
+          "type": "narrative",
+          "kicker": "Assessment",
+          "title": "KEY BOTTLENECK: BATTERY & HEAT",
+          "body": "Optical clarity crossed the usability bar. Next breakthroughs hinge on silicon efficiency, micro-OLED yield pricing, and tethered pocket compute pucks that lift mass off the brow.",
+          "span": "sm"
+        }
+      ]
+    }
+  ],
+  "activeReportId": null,
+  "permissions": {
+    "computerControlEnabled": true,
+    "internetAccessEnabled": true,
+    "microphoneEnabled": true,
+    "allowRoutineFileWrites": true,
+    "requireUiForLevel2": true,
+    "folders": [
+      {
+        "id": "folder_notes",
+        "label": "Working Notes",
+        "relativePath": "notes",
+        "access": "read-write",
+        "protected": false
+      },
+      {
+        "id": "folder_reports",
+        "label": "Saved Reports",
+        "relativePath": "reports",
+        "access": "read-write",
+        "protected": false
+      },
+      {
+        "id": "folder_personal",
+        "label": "Personal Documents",
+        "relativePath": "documents",
+        "access": "read",
+        "protected": true
+      },
+      {
+        "id": "folder_credentials",
+        "label": "Browser & Auth Stores",
+        "relativePath": "credentials",
+        "access": "none",
+        "protected": true
+      }
+    ]
+  },
+  "approvals": [],
+  "logs": [
+    {
+      "id": "log_7a3f4d0e01b3",
+      "timestamp": "2026-12-19T17:55:42.529Z",
+      "action": "MONDAY host initialized",
+      "target": "host-core",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Four-tier safety boundaries and tamper-evident log chain armed.",
+      "source": "host",
+      "prevHash": "GENESIS",
+      "hash": "f31380eaa157d3e1b53dcc6f64481afcab7b797a9499beeefaba46afa69b6621"
+    },
+    {
+      "id": "log_77104c95137f",
+      "timestamp": "2026-12-19T18:13:17.080Z",
+      "action": "AI request error",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete interaction.",
+      "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. ",
+      "source": "voice-desktop",
+      "prevHash": "f31380eaa157d3e1b53dcc6f64481afcab7b797a9499beeefaba46afa69b6621",
+      "hash": "d26396eeac731092ba0b1b380f5dfe701306ae2dd078b07baf10225490a52002"
+    },
+    {
+      "id": "log_5b548c0c45c4",
+      "timestamp": "2026-12-19T18:13:55.731Z",
+      "action": "AI request error",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete interaction.",
+      "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. ",
+      "source": "voice-desktop",
+      "prevHash": "d26396eeac731092ba0b1b380f5dfe701306ae2dd078b07baf10225490a52002",
+      "hash": "ac29ba636581480830d97c2d4fef1e73cc4b94d490c8b6c1c5d2a774986e261f"
+    },
+    {
+      "id": "log_2d5bb0500bde",
+      "timestamp": "2026-12-19T18:14:03.307Z",
+      "action": "AI request error",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete interaction.",
+      "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. ",
+      "source": "voice-desktop",
+      "prevHash": "ac29ba636581480830d97c2d4fef1e73cc4b94d490c8b6c1c5d2a774986e261f",
+      "hash": "e6313d2ee85960004feef916512bc9d8289cba8dab326251bb5cf803a39e3695"
+    },
+    {
+      "id": "log_2ad21c78f016",
+      "timestamp": "2026-12-19T18:18:19.755Z",
+      "action": "AI request error",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete interaction.",
+      "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. ",
+      "source": "desktop",
+      "prevHash": "e6313d2ee85960004feef916512bc9d8289cba8dab326251bb5cf803a39e3695",
+      "hash": "cd6b8419c92656e56199e0964841c2f418ccf4844c1a0506fb4a96ebce2c72e0"
+    },
+    {
+      "id": "log_aaa0bf94e6bb",
+      "timestamp": "2026-12-19T18:21:49.394Z",
+      "action": "Responded to owner query",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Replied with host context.",
+      "source": "voice-desktop",
+      "prevHash": "cd6b8419c92656e56199e0964841c2f418ccf4844c1a0506fb4a96ebce2c72e0",
+      "hash": "88bd7c57b814cadd34fcebf83e3ee0fa2a9af3e7dd5bdcde5413a08bcd19ec9d"
+    },
+    {
+      "id": "log_d3c4d9a1367e",
+      "timestamp": "2026-12-19T18:22:35.761Z",
+      "action": "Responded to owner query",
+      "target": "gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Live web search hit quota; replied directly via gemini-helium.",
+      "source": "voice-desktop",
+      "prevHash": "88bd7c57b814cadd34fcebf83e3ee0fa2a9af3e7dd5bdcde5413a08bcd19ec9d",
+      "hash": "9593c5515ca38946368ee68f1f447324bf924263e73b64a5b18359f2dcc92fce"
+    }
+  ],
+  "devices": [],
+  "deviceTokenHashes": {},
+  "emergencyStopped": false,
+  "emergencyReason": null
+}

@@ -1,12 +1,16 @@
 import { useState } from 'react';
 import {
+  Archive,
   Check,
   Download,
   ExternalLink,
   FileText,
   KeyRound,
   Lock,
+  LogOut,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -18,7 +22,10 @@ import {
 } from 'lucide-react';
 import type {
   AssistantVoice,
+  AuthSessionInfo,
+  EpistemicStatus,
   FolderPermission,
+  MemoryItem,
   MondayAppState,
   MondayConfig,
   PermissionSettings,
@@ -29,6 +36,7 @@ export type DrawerTab = 'history' | 'safety' | 'config' | 'android' | null;
 interface DesktopPanelsProps {
   activeTab: DrawerTab;
   state: MondayAppState;
+  authSession: AuthSessionInfo | null;
   isSending: boolean;
   onClose: () => void;
   onSendMessage: (text: string) => Promise<void>;
@@ -40,13 +48,24 @@ interface DesktopPanelsProps {
   onDecideApproval: (id: string, decision: 'approve' | 'deny') => Promise<void>;
   onRunCommand: (command: string) => Promise<{ ok?: boolean; blocked?: boolean; requiresApproval?: boolean; output?: string; reason?: string; level?: number }>;
   onVerifyLogs: () => Promise<{ valid: boolean; checkedCount: number; brokenAtId?: string }>;
-  onSaveMemory: (key: string, value: string, category: 'preference' | 'project' | 'fact' | 'rule') => Promise<void>;
+  onSaveMemory: (payload: {
+    key: string;
+    value: string;
+    category: 'preference' | 'project' | 'fact' | 'rule';
+    epistemicStatus: EpistemicStatus;
+    confidence?: number;
+    source?: string;
+  }) => Promise<{ error?: string }>;
+  onPatchMemory: (id: string, patch: Partial<MemoryItem>) => Promise<{ error?: string }>;
   onDeleteMemory: (id: string) => Promise<void>;
   onCreateNote: (filename: string, content: string) => Promise<{ error?: string; requiresApproval?: boolean }>;
   onReadFile: (relPath: string) => Promise<{ content?: string; error?: string }>;
   onRequestDeleteFile: (relPath: string) => Promise<void>;
   onCreatePairingCode: () => Promise<void>;
   onRevokeDevice: (id: string) => Promise<void>;
+  onExportAndroid: () => Promise<{ error?: string }>;
+  onRenewSession: () => Promise<void>;
+  onLogout: () => Promise<void>;
   onOpenMobileMode: () => void;
 }
 
@@ -78,6 +97,13 @@ export function DesktopPanels(props: DesktopPanelsProps) {
   const [memKey, setMemKey] = useState('');
   const [memVal, setMemVal] = useState('');
   const [memCat, setMemCat] = useState<'preference' | 'project' | 'fact' | 'rule'>('fact');
+  const [memStatus, setMemStatus] = useState<EpistemicStatus>('user-reported');
+  const [memSource, setMemSource] = useState('');
+  const [memConfidence, setMemConfidence] = useState('');
+  const [memSearch, setMemSearch] = useState('');
+  const [showArchivedMem, setShowArchivedMem] = useState(false);
+  const [memError, setMemError] = useState<string | null>(null);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [noteName, setNoteName] = useState('');
   const [noteBody, setNoteBody] = useState('');
   const [fileMsg, setFileMsg] = useState<string | null>(null);
@@ -701,12 +727,71 @@ export function DesktopPanels(props: DesktopPanelsProps) {
               </p>
             </div>
 
-            {/* Shared Long-Term Memory */}
-            <div className="space-y-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
-                Shared Long-Term Memory ({state.memories.length})
+            {/* Authenticated Session Control */}
+            {props.authSession && (
+              <div className="space-y-2.5 border-b border-slate-800 pb-5">
+                <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+                  Active Session
+                </div>
+                <div className="border border-slate-800/80 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                    <span className="text-white uppercase">
+                      {props.authSession.role} · {props.authSession.deviceName}
+                    </span>
+                    <span className="text-slate-400 tabular-nums">
+                      exp {new Date(props.authSession.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void props.onRenewSession()}
+                      className="hud-btn flex-1 flex items-center justify-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Rotate Token</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void props.onLogout()}
+                      className="hud-btn hud-btn-danger flex-1 flex items-center justify-center gap-1.5"
+                    >
+                      <LogOut className="w-3 h-3" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div className="space-y-2">
+            )}
+
+            {/* Shared Long-Term Memory (Epistemic Controls) */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+                  Shared Long-Term Memory ({state.memories.filter((m) => showArchivedMem || !m.archived).length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowArchivedMem((prev) => !prev)}
+                  className="font-mono text-[10px] uppercase text-slate-400 hover:text-white"
+                >
+                  {showArchivedMem ? 'Hide Archived' : 'Show Archived'}
+                </button>
+              </div>
+
+              <p className="font-mono text-[10px] text-slate-500 leading-relaxed">
+                Confidence values are optional and owner-entered (0.0–1.0). Automatic confidence scoring is not implemented.
+              </p>
+
+              <input
+                type="text"
+                value={memSearch}
+                onChange={(e) => setMemSearch(e.target.value)}
+                placeholder="Search memories by label, value, source, or status..."
+                className="w-full bg-[#080d18] border border-slate-700/60 px-3 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#ff1f5a]"
+              />
+
+              <div className="space-y-2 border border-slate-800/70 p-2.5">
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -719,6 +804,7 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                     value={memCat}
                     onChange={(e) => setMemCat(e.target.value as typeof memCat)}
                     className="hud-btn bg-[#050911]"
+                    aria-label="Memory category"
                   >
                     <option value="fact">Fact</option>
                     <option value="preference">Pref</option>
@@ -726,21 +812,75 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                     <option value="rule">Rule</option>
                   </select>
                 </div>
+                <input
+                  type="text"
+                  value={memVal}
+                  onChange={(e) => setMemVal(e.target.value)}
+                  placeholder="Value synced across Desktop & Android"
+                  className="w-full bg-[#080d18] border border-slate-700/60 px-3 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#ff1f5a]"
+                />
+                <div className="grid grid-cols-3 gap-2">
+                  <select
+                    value={memStatus}
+                    onChange={(e) => setMemStatus(e.target.value as EpistemicStatus)}
+                    className="hud-btn bg-[#050911] col-span-2"
+                    aria-label="Epistemic status"
+                  >
+                    <option value="user-reported">User Reported</option>
+                    <option value="confirmed-fact">Confirmed Fact</option>
+                    <option value="direct-observation">Direct Observation</option>
+                    <option value="inference">Inference</option>
+                    <option value="hypothesis">Hypothesis</option>
+                    <option value="unverified">Unverified</option>
+                  </select>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={memConfidence}
+                    onChange={(e) => setMemConfidence(e.target.value)}
+                    placeholder="Conf 0–1"
+                    aria-label="Optional confidence score between 0 and 1"
+                    className="bg-[#080d18] border border-slate-700/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#ff1f5a]"
+                  />
+                </div>
                 <div className="flex gap-2">
                   <input
                     type="text"
-                    value={memVal}
-                    onChange={(e) => setMemVal(e.target.value)}
-                    placeholder="Value synced across Desktop & Android"
-                    className="flex-1 bg-[#080d18] border border-slate-700/60 px-3 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#ff1f5a]"
+                    value={memSource}
+                    onChange={(e) => setMemSource(e.target.value)}
+                    placeholder="Source note (optional)"
+                    className="flex-1 bg-[#080d18] border border-slate-700/60 px-3 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#ff1f5a]"
                   />
                   <button
                     type="button"
                     onClick={async () => {
+                      setMemError(null);
                       if (!memKey.trim() || !memVal.trim()) return;
-                      await props.onSaveMemory(memKey.trim(), memVal.trim(), memCat);
+                      let parsedConf: number | undefined;
+                      if (memConfidence.trim() !== '') {
+                        const n = Number(memConfidence.trim());
+                        if (!Number.isFinite(n) || n < 0 || n > 1) {
+                          setMemError('Confidence must be between 0.0 and 1.0 (or blank).');
+                          return;
+                        }
+                        parsedConf = n;
+                      }
+                      const res = await props.onSaveMemory({
+                        key: memKey.trim(),
+                        value: memVal.trim(),
+                        category: memCat,
+                        epistemicStatus: memStatus,
+                        confidence: parsedConf,
+                        source: memSource.trim() || undefined,
+                      });
+                      if (res.error) {
+                        setMemError(res.error);
+                        return;
+                      }
                       setMemKey('');
                       setMemVal('');
+                      setMemSource('');
+                      setMemConfidence('');
                     }}
                     className="hud-btn flex items-center gap-1"
                   >
@@ -748,26 +888,76 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                     <span>Add</span>
                   </button>
                 </div>
+                {memError && <p className="font-mono text-[10px] text-[#ff9bb5]">{memError}</p>}
               </div>
+
               <div className="divide-y divide-slate-800/70">
-                {state.memories.map((m) => (
-                  <div key={m.id} className="py-2.5 flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-                        {m.key} · {m.category}
-                      </p>
-                      <p className="text-[12px] text-slate-200 mt-0.5 leading-snug">{m.value}</p>
+                {state.memories
+                  .filter((m) => (showArchivedMem ? true : !m.archived))
+                  .filter((m) => {
+                    const q = memSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      m.key.toLowerCase().includes(q) ||
+                      m.value.toLowerCase().includes(q) ||
+                      (m.source || '').toLowerCase().includes(q) ||
+                      (m.epistemicStatus || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((m) => (
+                    <div key={m.id} className={`py-2.5 space-y-1.5 ${m.archived ? 'opacity-60' : ''}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
+                            {m.key} · {m.category} · {m.epistemicStatus || 'unverified'}
+                            {typeof m.confidence === 'number' ? ` · ${m.confidence.toFixed(2)}` : ''}
+                            {m.confirmed ? ' · CONFIRMED' : ''}
+                            {m.archived ? ' · ARCHIVED' : ''}
+                          </p>
+                          <p className="text-[12px] text-slate-200 mt-0.5 leading-snug">{m.value}</p>
+                          {m.source && (
+                            <p className="font-mono text-[9px] text-slate-500 mt-0.5">
+                              src: {m.source}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3 font-mono text-[10px]">
+                        {props.authSession?.role === 'owner' && !m.confirmed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void props.onPatchMemory(m.id, {
+                                confirmed: true,
+                                epistemicStatus: 'confirmed-fact',
+                              })
+                            }
+                            className="inline-flex items-center gap-1 text-emerald-300 hover:text-white"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Confirm</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void props.onPatchMemory(m.id, { archived: !m.archived })}
+                          className="inline-flex items-center gap-1 text-slate-400 hover:text-white"
+                        >
+                          {m.archived ? <RotateCcw className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
+                          <span>{m.archived ? 'Restore' : 'Archive'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void props.onDeleteMemory(m.id)}
+                          className="inline-flex items-center gap-1 text-slate-500 hover:text-[#ff6b93]"
+                          aria-label={`Delete memory ${m.key}`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void props.onDeleteMemory(m.id)}
-                      className="text-slate-500 hover:text-[#ff6b93] shrink-0"
-                      aria-label={`Delete memory ${m.key}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                  ))}
               </div>
             </div>
           </>
@@ -874,14 +1064,20 @@ export function DesktopPanels(props: DesktopPanelsProps) {
               <p className="text-[12px] text-slate-300 leading-relaxed">
                 Download the complete Kotlin + Jetpack Compose project archive pre-pointed to this host URL. Open it in Android Studio and build with <span className="font-mono text-white">./gradlew assembleDebug</span> to produce an installable APK.
               </p>
-              <a
-                href="/api/android/export"
-                download="monday-android-companion.zip"
+              <button
+                type="button"
+                onClick={async () => {
+                  setExportMsg(null);
+                  const res = await props.onExportAndroid();
+                  if (res.error) setExportMsg(res.error);
+                  else setExportMsg('Downloaded authenticated Android companion source archive.');
+                }}
                 className="hud-btn w-full flex items-center justify-center gap-2 py-2.5"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download Android Project (.zip)</span>
-              </a>
+              </button>
+              {exportMsg && <p className="font-mono text-[10px] text-slate-300">{exportMsg}</p>}
               <p className="font-mono text-[10px] text-slate-500 leading-relaxed">
                 Note: APK compilation requires Android SDK/Gradle on your machine; this web host cannot compile signed APKs directly inside the browser sandbox.
               </p>
