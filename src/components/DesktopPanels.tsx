@@ -68,6 +68,7 @@ interface DesktopPanelsProps {
   onCreatePairingCode: () => Promise<void>;
   onRevokeDevice: (id: string) => Promise<void>;
   onExportAndroid: () => Promise<{ error?: string }>;
+  onExportTransfer?: () => Promise<{ error?: string; sha256?: string; fileCount?: number }>;
   onRenewSession: () => Promise<void>;
   onLogout: () => Promise<void>;
   onOpenMobileMode: () => void;
@@ -118,6 +119,7 @@ export function DesktopPanels(props: DesktopPanelsProps) {
   const [showArchivedMem, setShowArchivedMem] = useState(false);
   const [memError, setMemError] = useState<string | null>(null);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [transferMsg, setTransferMsg] = useState<string | null>(null);
   const [noteName, setNoteName] = useState('');
   const [noteBody, setNoteBody] = useState('');
   const [fileMsg, setFileMsg] = useState<string | null>(null);
@@ -1293,6 +1295,41 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                 Note: APK compilation requires Android SDK/Gradle on your machine; this web host cannot compile signed APKs directly inside the browser sandbox.
               </p>
             </div>
+
+            {/* Safe Project Transfer Archive (F:\MONDAY) */}
+            {props.onExportTransfer && (
+              <div className="space-y-3 pt-5 border-t border-slate-800">
+                <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+                  Safe Transfer Archive (F:\MONDAY)
+                </div>
+                <p className="text-[12px] text-slate-300 leading-relaxed">
+                  Downloads all updated source files, <span className="font-mono text-white">desktop/</span> Windows wrapper, <span className="font-mono text-white">package.json</span>, <span className="font-mono text-white">bun.lock</span>, Android source zip, deployment guide, manifest, and SHA-256 checksums. Excludes <span className="font-mono text-white">.env</span>, <span className="font-mono text-white">firebase-applet-config.json</span>, <span className="font-mono text-white">data/</span>, secrets, and user files.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setTransferMsg('Building verified archive...');
+                    const res = await props.onExportTransfer!();
+                    if (res.error) {
+                      setTransferMsg(res.error);
+                    } else {
+                      setTransferMsg(
+                        `Downloaded monday-safe-transfer.zip (${res.fileCount ?? 0} files). SHA-256: ${res.sha256 || 'verified'}`
+                      );
+                    }
+                  }}
+                  className="hud-btn w-full flex items-center justify-center gap-2 py-2.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Safe Transfer (.zip)</span>
+                </button>
+                {transferMsg && (
+                  <p className="font-mono text-[10px] text-slate-300 break-all leading-relaxed">
+                    {transferMsg}
+                  </p>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>

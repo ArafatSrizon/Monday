@@ -5,6 +5,7 @@ import type { AuthSessionInfo } from '../../shared/types';
 interface AuthGateProps {
   needsBootstrap: boolean;
   usingEnvPasscode: boolean;
+  notice?: string | null;
   onAuthenticated: (token: string, session: AuthSessionInfo) => void;
   onSwitchToMobilePairing: () => void;
 }
@@ -12,6 +13,7 @@ interface AuthGateProps {
 export function AuthGate({
   needsBootstrap,
   usingEnvPasscode,
+  notice,
   onAuthenticated,
   onSwitchToMobilePairing,
 }: AuthGateProps) {
@@ -102,6 +104,12 @@ export function AuthGate({
             ? 'Enter the MONDAY_OWNER_PASSCODE configured in your host environment.'
             : 'Enter your owner passcode to unlock voice, shared memory, research, and safety controls.'}
         </p>
+
+        {notice && (
+          <p className="border border-amber-500/45 bg-amber-950/20 px-3 py-2 font-mono text-[11px] text-amber-200">
+            {notice}
+          </p>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div>

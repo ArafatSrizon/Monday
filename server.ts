@@ -65,6 +65,7 @@ import {
   REFERENCE_VR_REPORT,
 } from './server/defaultData.js';
 import { generateAndroidProjectZip } from './server/androidTemplate.js';
+import { generateSafeTransferPackage } from './server/transferPackage.js';
 import {
   GeminiTtsProvider,
   MONDAY_VOICE_IDENTITY,
@@ -106,6 +107,86 @@ const audioAi = new GoogleGenAI({
 
 // Replaceable TTS provider (swap or chain with local Piper/Kokoro/Windows SAPI sidecar in desktop builds).
 const ttsProvider = new GeminiTtsProvider(audioAi);
+
+// Free-tier resilient text model chain with in-memory cooldown so daily 429 limits don't stall voice turns.
+const TEXT_MODEL_CHAIN = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
+type TextModelId = (typeof TEXT_MODEL_CHAIN)[number];
+const modelCooldownUntil: Partial<Record<TextModelId, number>> = {};
+
+function isQuotaOrOverloadError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(429|503)\b|quota|rate limit|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(msg);
+}
+
+function recordModelCooldown(model: TextModelId, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isDailyLimit = /per day|daily|limit:\s*20|retry in \d+h/i.test(msg);
+  const durationMs = isDailyLimit ? 30 * 60 * 1000 : 2 * 60 * 1000;
+  modelCooldownUntil[model] = Date.now() + durationMs;
+}
+
+type NonStreamInteraction = Extract<
+  Awaited<ReturnType<typeof ai.interactions.create>>,
+  { output_text?: string; steps?: unknown[] }
+>;
+
+async function createTextInteractionWithFallback(params: {
+  input: string;
+  system_instruction?: string;
+  tools?: Array<{ type: 'google_search' }>;
+  response_format?: {
+    type: 'text';
+    mime_type: 'application/json';
+    schema: Record<string, unknown>;
+  };
+  heliumThinkingLevel?: 'minimal' | 'low' | 'medium';
+}): Promise<{ interaction: NonStreamInteraction; model: TextModelId }> {
+  const now = Date.now();
+  const ordered = [
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) <= now),
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) > now),
+  ];
+
+  let lastErr: unknown = new Error('No Gemini text model available.');
+  for (const model of ordered) {
+    try {
+      const reqPayload: Record<string, unknown> = {
+        model,
+        input: params.input,
+        stream: false,
+        store: false,
+      };
+      if (params.system_instruction) {
+        reqPayload.system_instruction = params.system_instruction;
+      }
+      if (params.tools && params.tools.length > 0) {
+        reqPayload.tools = params.tools;
+      }
+      if (params.response_format) {
+        reqPayload.response_format = params.response_format;
+      }
+      // gemini-3.5-flash-lite defaults to minimal thinking; keep explicit thinking_level scoped to gemini-helium.
+      if (model === 'gemini-helium' && params.heliumThinkingLevel) {
+        reqPayload.generation_config = { thinking_level: params.heliumThinkingLevel };
+      }
+
+      const interaction = (await ai.interactions.create(
+        reqPayload as Parameters<typeof ai.interactions.create>[0]
+      )) as NonStreamInteraction;
+      return { interaction, model };
+    } catch (err) {
+      lastErr = err;
+      if (isQuotaOrOverloadError(err)) {
+        recordModelCooldown(model, err);
+        const shortMsg = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+        console.warn(`[MONDAY AI] Model ${model} hit quota/load limit (${shortMsg}); trying fallback.`);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
 
 interface PersistedData {
   config: MondayConfig;
@@ -892,7 +973,15 @@ app.post('/api/auth/renew', requireAuth, (req: AuthedRequest, res) => {
   old.revoked = true;
   db.sessions.push(record);
   saveState();
-  closeSocketsForSession((m) => m.sessionId === old.id, 'Session rotated.');
+  // Silently retire old sockets so the client does not receive auth:revoked before the HTTP response returns the new token.
+  for (const [ws, meta] of socketSessions.entries()) {
+    if (meta.sessionId === old.id) {
+      socketSessions.delete(ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(4000, 'Session rotated');
+      }
+    }
+  }
   res.json({ token, session: toPublicSession(record) });
 });
 
@@ -1731,6 +1820,28 @@ app.get('/api/android/export', requireOwner, async (req: AuthedRequest, res) => 
   }
 });
 
+app.get('/api/project/export', requireOwner, async (req: AuthedRequest, res) => {
+  try {
+    const hostUrl = safeExportHostUrl(req);
+    const pkg = await generateSafeTransferPackage(process.cwd(), hostUrl);
+    appendLog({
+      action: 'Exported safe project transfer archive',
+      target: pkg.filename,
+      level: 0,
+      approvalStatus: 'auto',
+      result: `Bundled ${pkg.fileCount} files (${pkg.sizeBytes} bytes, secrets/data excluded). SHA-256: ${pkg.sha256}`,
+      source: deriveSource(req.authSession),
+    });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${pkg.filename}"`);
+    res.setHeader('X-Archive-SHA256', pkg.sha256);
+    res.setHeader('X-Archive-Files', String(pkg.fileCount));
+    res.send(pkg.buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Transfer export failed.' });
+  }
+});
+
 // Live Chat Endpoint (Gemini Interactions API + safety gate)
 app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
   const ip = getClientIp(req);
@@ -1875,47 +1986,48 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
     console.log(`[MONDAY Chat] source=${source} liveSearch=${needsLiveSearch} msg="${rawMessage.slice(0, 80)}"`);
 
     let interaction;
+    let usedModel: TextModelId = 'gemini-helium';
     let searchFallbackUsed = false;
 
     if (needsLiveSearch) {
       try {
-        interaction = await ai.interactions.create({
-          model: 'gemini-helium',
+        const resSearch = await createTextInteractionWithFallback({
           input: contextPrompt,
           system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-          generation_config: { thinking_level: 'low' },
-          tools: [{ type: 'google_search' as const }],
-          store: false,
+          heliumThinkingLevel: 'low',
+          tools: [{ type: 'google_search' }],
         });
+        interaction = resSearch.interaction;
+        usedModel = resSearch.model;
       } catch (searchErr) {
         const errMsg = searchErr instanceof Error ? searchErr.message : String(searchErr);
         console.warn(`[MONDAY Chat] google_search failed (${errMsg.slice(0, 120)}), retrying without grounding`);
-        if (/\b429\b|quota|RESOURCE_EXHAUSTED/i.test(errMsg)) {
+        if (isQuotaOrOverloadError(searchErr)) {
           searchFallbackUsed = true;
-          interaction = await ai.interactions.create({
-            model: 'gemini-helium',
+          const resDirect = await createTextInteractionWithFallback({
             input: `${contextPrompt}\n\nNote: Live web search quota is temporarily unavailable on this API key. Answer directly using your built-in knowledge, and briefly mention if current live data couldn't be looked up.`,
             system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-            generation_config: { thinking_level: 'low' },
-            store: false,
+            heliumThinkingLevel: 'low',
           });
+          interaction = resDirect.interaction;
+          usedModel = resDirect.model;
         } else {
           throw searchErr;
         }
       }
     } else {
-      interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+      const resDirect = await createTextInteractionWithFallback({
         input: contextPrompt,
         system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-        generation_config: { thinking_level: 'low' },
-        store: false,
+        heliumThinkingLevel: 'low',
       });
+      interaction = resDirect.interaction;
+      usedModel = resDirect.model;
     }
 
     const text =
       interaction.output_text?.trim() || "I heard you, though the response came back empty. Say that again?";
-    console.log(`[MONDAY Chat] replied in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
+    console.log(`[MONDAY Chat] replied via ${usedModel} in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
 
     const sources: SourceCitation[] = [];
     for (const step of interaction.steps ?? []) {
@@ -1971,32 +2083,33 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
 
     appendLog({
       action: 'Responded to owner query',
-      target: 'gemini-helium',
+      target: usedModel,
       level: 0,
       approvalStatus: 'auto',
       result:
         sources.length > 0
-          ? `Replied with ${sources.length} grounded web sources.`
+          ? `Replied via ${usedModel} with ${sources.length} grounded web sources.`
           : searchFallbackUsed
-          ? 'Live web search hit quota; replied directly via gemini-helium.'
-          : 'Replied with host context.',
+          ? `Live web search hit quota; replied directly via ${usedModel}.`
+          : `Replied via ${usedModel} with host context.`,
       source,
     });
 
-    res.json({ userMsg, reply, searchFallbackUsed });
+    res.json({ userMsg, reply, searchFallbackUsed, model: usedModel });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'AI orchestration error';
+    const isQuota = isQuotaOrOverloadError(err);
     console.error(`[MONDAY Chat] ERROR:`, message);
     appendLog({
       action: 'AI request error',
-      target: 'gemini-helium',
+      target: TEXT_MODEL_CHAIN.join('/'),
       level: 0,
       approvalStatus: 'auto',
       result: 'Failed to complete interaction.',
       error: message,
       source,
     });
-    res.status(502).json({ error: message });
+    res.status(isQuota ? 429 : 502).json({ error: message });
   }
 });
 
@@ -2115,11 +2228,9 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
     };
     broadcast({ type: 'research:progress', payload: researchState });
 
-    const grounded = await ai.interactions.create({
-      model: 'gemini-helium',
+    const { interaction: grounded } = await createTextInteractionWithFallback({
       input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual. Never invent numbers.`,
       tools: [{ type: 'google_search' }],
-      store: false,
     });
 
     if (isCancelled()) {
@@ -2158,8 +2269,7 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
     broadcast({ type: 'research:progress', payload: researchState });
 
     const groundedText = (grounded.output_text || '').trim();
-    const structured = await ai.interactions.create({
-      model: 'gemini-helium',
+    const { interaction: structured } = await createTextInteractionWithFallback({
       input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts and numbers explicitly supported by the notes; leave charts empty if numeric series are absent.\n\nNotes:\n${groundedText}`,
       response_format: {
         type: 'text',
@@ -2214,7 +2324,6 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
           required: ['headline', 'summary', 'narratives', 'bulletsTitle', 'bullets', 'charts'],
         },
       },
-      store: false,
     });
 
     if (isCancelled()) {

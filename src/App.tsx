@@ -156,6 +156,7 @@ export default function App() {
   const [gmailToken, setGmailToken] = useState<string | null>(null);
   const [gmailSigningIn, setGmailSigningIn] = useState(false);
   const [gmailAuthNotice, setGmailAuthNotice] = useState<string | null>(null);
+  const [authGateNotice, setAuthGateNotice] = useState<string | null>(null);
   const [coreFlashStatus, setCoreFlashStatus] = useState<'interrupted' | 'error' | null>(null);
   const [wakeWordStatus, setWakeWordStatus] = useState<'off' | 'active' | 'paused' | 'unavailable' | 'denied'>('off');
 
@@ -178,6 +179,7 @@ export default function App() {
   const isListeningRef = useRef(false);
   const voiceSettingsRef = useRef<VoiceSettings>(DEFAULT_VOICE_SETTINGS);
   const toggleMicRef = useRef<() => void>(() => {});
+  const refreshAuthStatusRef = useRef<() => void>(() => {});
   const speechSeqRef = useRef(0);
   const latestTranscriptRef = useRef('');
   const submittedTurnRef = useRef(false);
@@ -310,11 +312,12 @@ export default function App() {
   }, [cleanupMicStream]);
 
   const clearAuthSession = useCallback(
-    (toastMsg?: string) => {
+    (noticeMsg?: string) => {
       stopSpeech();
       stopMic();
-      wsRef.current?.close();
+      const oldWs = wsRef.current;
       wsRef.current = null;
+      oldWs?.close();
       authTokenRef.current = null;
       clearGmailAccessToken();
       setGmailToken(null);
@@ -326,9 +329,10 @@ export default function App() {
       setWsConnected(false);
       setLoaded(false);
       setActiveTab(null);
-      if (toastMsg) showError(toastMsg);
+      setAuthGateNotice(noticeMsg || null);
+      refreshAuthStatusRef.current();
     },
-    [showError, stopMic, stopSpeech]
+    [stopMic, stopSpeech]
   );
 
   // Listen to Firebase Auth state for Gmail (in-memory token only)
@@ -605,6 +609,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    refreshAuthStatusRef.current = () => {
+      void refreshAuthStatus();
+    };
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
     void refreshAuthStatus();
   }, [refreshAuthStatus]);
 
@@ -747,6 +757,7 @@ export default function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (!active || wsRef.current !== ws) return;
         backoff = 1000;
         // First-frame authenticated handshake (no URL query tokens)
         if (authTokenRef.current) {
@@ -755,6 +766,7 @@ export default function App() {
       };
 
       ws.onmessage = (event) => {
+        if (!active || wsRef.current !== ws) return;
         try {
           const parsed = JSON.parse(event.data) as WsEvent;
           if (parsed && parsed.type) {
@@ -766,8 +778,9 @@ export default function App() {
       };
 
       ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
         setWsConnected(false);
-        if (active && ev.code !== 1008 && authTokenRef.current) {
+        if (active && ev.code !== 1008 && ev.code !== 4000 && authTokenRef.current) {
           reconnectTimer = setTimeout(connectWs, backoff);
           backoff = Math.min(10000, backoff * 1.6);
         }
@@ -1338,6 +1351,26 @@ export default function App() {
     return {};
   }, [apiFetch]);
 
+  const exportTransferArchive = useCallback(async () => {
+    const res = await apiFetch('/api/project/export');
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      return { error: d.error || 'Owner session required to export transfer archive.' };
+    }
+    const sha256 = res.headers.get('X-Archive-SHA256') || undefined;
+    const fileCountRaw = Number(res.headers.get('X-Archive-Files') || '0');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'monday-safe-transfer.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { sha256, fileCount: fileCountRaw || undefined };
+  }, [apiFetch]);
+
   const renewSession = useCallback(async () => {
     const res = await apiFetch('/api/auth/renew', { method: 'POST' });
     if (!res.ok) return;
@@ -1400,8 +1433,10 @@ export default function App() {
       <AuthGate
         needsBootstrap={needsBootstrap}
         usingEnvPasscode={usingEnvPasscode}
+        notice={authGateNotice}
         onAuthenticated={(token, session) => {
           authTokenRef.current = token;
+          setAuthGateNotice(null);
           setSessionToken(token);
           setAuthSession(session);
           setNeedsBootstrap(false);
@@ -1717,6 +1752,7 @@ export default function App() {
         onCreatePairingCode={createPairingCode}
         onRevokeDevice={revokeDevice}
         onExportAndroid={exportAndroid}
+        onExportTransfer={exportTransferArchive}
         onRenewSession={renewSession}
         onLogout={logout}
         onOpenMobileMode={() => {
