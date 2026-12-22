@@ -184,6 +184,12 @@ export type LanguagePreference = 'auto' | 'en-US' | 'bn-BD' | 'mixed';
 
 export type VoiceGender = 'female' | 'male';
 
+export type VoiceConsistencyStatus =
+  | 'primary-starting-point'
+  | 'secondary-model-unverified'
+  | 'local-female-matched'
+  | 'local-no-compatible-voice';
+
 export type ListeningMode = 'push-to-talk' | 'wake-word';
 
 export type EmotionContext =

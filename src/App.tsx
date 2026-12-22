@@ -59,7 +59,7 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   listeningMode: 'push-to-talk',
   preferredMicId: '',
   preferredSpeakerId: '',
-  localTtsFallback: true,
+  localTtsFallback: false,
   endpointSilenceMs: 900,
   ttsFirstChunkTimeoutMs: 3000,
 };
@@ -570,7 +570,11 @@ export default function App() {
         if (fatal) {
           showErrorRef.current(message);
         } else {
-          console.warn('[MONDAY TTS Fallback]', message);
+          console.warn('[MONDAY Voice Notice]', message);
+          setErrorToast(message);
+          setTimeout(() => {
+            setErrorToast((prev) => (prev === message ? null : prev));
+          }, 6500);
         }
       },
     });
@@ -602,7 +606,7 @@ export default function App() {
       turnStartMsRef.current = Date.now();
       const qSeq = queue.beginTurn(replayTurnId, turnStartMsRef.current);
 
-      const { sentences } = drainCompleteSentences(text, { flush: true, minChars: 16, maxChars: 200 });
+      const { sentences } = drainCompleteSentences(text, { flush: true, minChars: 48, maxChars: 340 });
       if (sentences.length === 0) {
         queue.enqueue(qSeq, text);
       } else {

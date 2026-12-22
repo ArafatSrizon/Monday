@@ -19,13 +19,14 @@ export type TextModelId = (typeof TEXT_MODEL_ORDER)[number];
 export const SEARCH_PROVIDER_ID = 'google_search' as const;
 
 export const PRIMARY_TTS_MODEL = 'gemini-3.8-flash-lite-tts' as const;
+// Kept strictly as an inactive historical key so existing health logs are preserved; NEVER selected at runtime.
 export const SECONDARY_TTS_MODEL = 'gemini-3.8-flash-tts' as const;
-export const TTS_MODEL_ORDER = [PRIMARY_TTS_MODEL, SECONDARY_TTS_MODEL] as const;
-export type TtsModelId = (typeof TTS_MODEL_ORDER)[number];
+export const TTS_MODEL_ORDER = [PRIMARY_TTS_MODEL] as const;
+export type TtsModelId = typeof PRIMARY_TTS_MODEL;
 // Backwards-compatible alias
 export const TTS_PROVIDER_ID = PRIMARY_TTS_MODEL;
 
-export type TrackedProviderId = TextModelId | typeof SEARCH_PROVIDER_ID | TtsModelId;
+export type TrackedProviderId = TextModelId | typeof SEARCH_PROVIDER_ID | typeof PRIMARY_TTS_MODEL | typeof SECONDARY_TTS_MODEL;
 
 const HEALTH_FILE = path.join(DATA_DIR, 'monday-health.json');
 const MAX_SAMPLES = 50;
@@ -72,8 +73,8 @@ function createDefaultHealthData(): PersistedHealthData {
       [PRIMARY_TEXT_MODEL]: defaultProvider(PRIMARY_TEXT_MODEL, 'Gemini 3.5 Flash Lite', 'primary'),
       [SECONDARY_TEXT_MODEL]: defaultProvider(SECONDARY_TEXT_MODEL, 'Gemini Helium', 'secondary'),
       [SEARCH_PROVIDER_ID]: defaultProvider(SEARCH_PROVIDER_ID, 'Google Search Grounding', 'search'),
-      [PRIMARY_TTS_MODEL]: defaultProvider(PRIMARY_TTS_MODEL, 'Gemini 3.8 Flash Lite TTS', 'tts'),
-      [SECONDARY_TTS_MODEL]: defaultProvider(SECONDARY_TTS_MODEL, 'Gemini 3.8 Flash TTS', 'tts-secondary'),
+      [PRIMARY_TTS_MODEL]: defaultProvider(PRIMARY_TTS_MODEL, 'Gemini 3.8 Flash Lite TTS (Locked Primary)', 'tts'),
+      [SECONDARY_TTS_MODEL]: defaultProvider(SECONDARY_TTS_MODEL, 'Gemini 3.8 Flash TTS (Disabled — Single Voice Lock)', 'tts-secondary'),
     },
     recentSamples: [],
   };
@@ -135,6 +136,55 @@ export function parseProviderRetryDelayMs(err: unknown): number | null {
   const totalMs = Math.round((hours * 3600 + mins * 60 + secs) * 1000);
   if (!Number.isFinite(totalMs) || totalMs <= 0) return null;
   return Math.min(MAX_PROVIDER_RESET_MS, totalMs);
+}
+
+/**
+ * Parse per-minute request limits like:
+ * - "(limit: 3 requests per minute on Free Tier)"
+ */
+export function parseProviderRpmLimit(errOrMessage: unknown): number | null {
+  const msg =
+    typeof errOrMessage === 'string'
+      ? errOrMessage
+      : errOrMessage instanceof Error
+      ? errOrMessage.message
+      : String(errOrMessage || '');
+  const match = /limit:\s*(\d+)\s*requests?\s+per\s+minute/i.exec(msg);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) && n >= 1 && n <= 1000 ? Math.floor(n) : null;
+}
+
+const RPM_WINDOW_MS = 62_000; // 60s window + 2s clock skew buffer
+const rpmTimestamps: Partial<Record<TrackedProviderId, number[]>> = {};
+const learnedRpmLimits: Partial<Record<TrackedProviderId, number>> = {};
+
+function pruneRpmWindow(id: TrackedProviderId, now: number): number[] {
+  const list = rpmTimestamps[id];
+  if (!list || list.length === 0) return [];
+  const cutoff = now - RPM_WINDOW_MS;
+  const fresh = list.filter((ts) => ts > cutoff);
+  rpmTimestamps[id] = fresh;
+  return fresh;
+}
+
+function getEffectiveRpmLimit(id: TrackedProviderId): number | null {
+  if (learnedRpmLimits[id]) return learnedRpmLimits[id]!;
+  const lastErr = healthData.providers[id]?.lastError;
+  if (lastErr) {
+    const parsed = parseProviderRpmLimit(lastErr);
+    if (parsed) {
+      learnedRpmLimits[id] = parsed;
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export function markProviderAttemptDispatched(id: TrackedProviderId, now = Date.now()): void {
+  const fresh = pruneRpmWindow(id, now);
+  fresh.push(now);
+  rpmTimestamps[id] = fresh;
 }
 
 export function classifyFailure(err: unknown): { reason: CooldownReason; statusCode: number | null; cooldownMs: number } {
@@ -259,6 +309,21 @@ export function canAttemptProvider(id: TrackedProviderId, now = Date.now()): {
       cooldownReason: p.cooldownReason || null,
     };
   }
+  // Proactive RPM sliding-window check for models with a known per-minute quota (e.g. 3 req/min Free Tier)
+  const rpmLimit = getEffectiveRpmLimit(id);
+  if (rpmLimit) {
+    const fresh = pruneRpmWindow(id, now);
+    if (fresh.length >= rpmLimit) {
+      const oldest = fresh[0];
+      const waitMs = Math.max(1000, oldest + RPM_WINDOW_MS - now);
+      return {
+        allowed: false,
+        state: 'open',
+        retryInSec: Math.max(1, Math.ceil(waitMs / 1000)),
+        cooldownReason: 'rate-limit',
+      };
+    }
+  }
   if (state === 'half-open') {
     // Extra safety: never probe a daily-quota provider before cooldownUntil
     if (p.cooldownReason === 'daily-quota' && p.cooldownUntil > now) {
@@ -324,6 +389,10 @@ export function recordProviderFailure(
   const now = Date.now();
   const { reason, statusCode } = classifyFailure(err);
   const parsedRetryMs = parseProviderRetryDelayMs(err);
+  const parsedRpm = parseProviderRpmLimit(msg);
+  if (parsedRpm) {
+    learnedRpmLimits[id] = parsedRpm;
+  }
 
   p.totalRequests += 1;
   p.totalFailures += 1;
@@ -401,7 +470,11 @@ export function getOrderedTextModels(preferSecondary = false): TextModelId[] {
 
 export function getOrderedTtsModels(): TtsModelId[] {
   const now = Date.now();
-  return TTS_MODEL_ORDER.filter((id) => effectiveCircuitState(healthData.providers[id], now) !== 'open');
+  // Single-voice lock: ONLY the original locked model (gemini-3.8-flash-lite-tts) may ever run.
+  if (effectiveCircuitState(healthData.providers[PRIMARY_TTS_MODEL], now) === 'open') return [];
+  const rpmLimit = getEffectiveRpmLimit(PRIMARY_TTS_MODEL);
+  if (rpmLimit && pruneRpmWindow(PRIMARY_TTS_MODEL, now).length >= rpmLimit) return [];
+  return [PRIMARY_TTS_MODEL];
 }
 
 export function getProviderHealth(id: TrackedProviderId): ProviderHealthState {

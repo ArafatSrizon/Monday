@@ -1276,6 +1276,18 @@
       "source": "desktop",
       "prevHash": "67cc20e5424be410763ac6b8a476b13e49c2cf2a5432d31c1faf65886ce7cd41",
       "hash": "d8743f54efa0ae517ab3d518162ce15d40a9cc2f1aaa6fddcd127095b2b8d66b"
+    },
+    {
+      "id": "log_8366f8ae2665",
+      "timestamp": "2026-12-22T09:21:53.963Z",
+      "action": "Configuration updated",
+      "target": "host-config",
+      "level": 1,
+      "approvalStatus": "auto",
+      "result": "Owner=Srizon, TTS=true, Gender=female, Voice=Kore, Lang=auto, Speed=1",
+      "source": "desktop",
+      "prevHash": "d8743f54efa0ae517ab3d518162ce15d40a9cc2f1aaa6fddcd127095b2b8d66b",
+      "hash": "dc48e08c3270eb63dbc79bccface242610d6f2e3b3780d83653fb4bdec650c6b"
     }
   ],
   "devices": [],
@@ -1423,6 +1435,50 @@
       "createdAt": "2026-12-22T09:02:09.302Z",
       "expiresAt": "2026-12-22T21:02:09.302Z",
       "lastSeen": "2026-12-22T09:02:09.302Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_ef2aafd44135",
+      "tokenHash": "58fd7a6dc2f3698c73c3cbb837f076d69bf2801220208d34f3fd4ca57523613b",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:15:07.707Z",
+      "expiresAt": "2026-12-22T21:15:07.707Z",
+      "lastSeen": "2026-12-22T09:16:31.896Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_db3c759dc54e",
+      "tokenHash": "77b11b80e34eac94c038a80dc128406ede301cfa2ffcc1496ff5ca1f1b71f044",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:16:36.946Z",
+      "expiresAt": "2026-12-22T21:16:36.946Z",
+      "lastSeen": "2026-12-22T09:16:36.946Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_4b7cd4ba305b",
+      "tokenHash": "ba0e213f16183ff1c23e98da17051a4fff0838d9091afc4d2bae7415a46b25ef",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:19:36.167Z",
+      "expiresAt": "2026-12-22T21:19:36.167Z",
+      "lastSeen": "2026-12-22T09:21:47.584Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_16ea22c9bfd4",
+      "tokenHash": "47124631f5cddb60d4c8f25f1e928f50239ed782f33138ff31bb23b405497319",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:21:53.925Z",
+      "expiresAt": "2026-12-22T21:21:53.925Z",
+      "lastSeen": "2026-12-22T09:21:53.961Z",
       "revoked": false
     }
   ],

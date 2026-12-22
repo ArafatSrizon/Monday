@@ -1,4 +1,4 @@
-import type { LanguagePreference, VoiceGender, VoiceSettings } from '../../shared/types';
+import type { VoiceSettings } from '../../shared/types';
 
 export interface VoiceQueueCallbacks {
   getAudioContext: () => AudioContext | null;
@@ -48,12 +48,21 @@ interface QueuedSentence {
 
 const PCM_SAMPLE_RATE = 24000;
 const BASE_PREFETCH_CONCURRENCY = 1;
-const HEALTHY_PREFETCH_CONCURRENCY = 2;
-const HEALTHY_STREAK_FOR_PREFETCH_2 = 2;
+const INITIAL_JITTER_PREBUFFER_SAMPLES = Math.round(PCM_SAMPLE_RATE * 0.14); // 140ms cushion prevents micro-gaps
+const MIN_PLAY_FRAME_SAMPLES = Math.round(PCM_SAMPLE_RATE * 0.08); // 80ms coalesced frames prevent choppy scheduling
+const MICRO_FADE_SAMPLES = Math.round(PCM_SAMPLE_RATE * 0.003); // 3ms anti-click envelope
 const DEFAULT_FIRST_CHUNK_TIMEOUT_MS = 3000;
 const MIN_FIRST_CHUNK_TIMEOUT_MS = 1000;
 const MAX_FIRST_CHUNK_TIMEOUT_MS = 8000;
-const NATURAL_INTER_SENTENCE_PAUSE_MS = 110;
+
+function computeNaturalPauseMs(text: string): number {
+  const trimmed = text.trim();
+  if (/(\.{3}|…|—)\s*$/.test(trimmed)) return 300;
+  if (/\?\s*["')\]”’]*$/.test(trimmed)) return 260;
+  if (/!\s*["')\]”’]*$/.test(trimmed)) return 220;
+  if (/[.।]\s*["')\]”’]*$/.test(trimmed)) return 210;
+  return 110;
+}
 
 function resolveFirstChunkTimeoutMs(vs: VoiceSettings): number {
   const raw = vs.ttsFirstChunkTimeoutMs;
@@ -63,28 +72,8 @@ function resolveFirstChunkTimeoutMs(vs: VoiceSettings): number {
   return DEFAULT_FIRST_CHUNK_TIMEOUT_MS;
 }
 
-function pickLocalVoice(langPref: LanguagePreference, gender: VoiceGender): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
-
-  const targetLang = langPref === 'bn-BD' ? 'bn' : 'en';
-  const langMatches = voices.filter((v) => v.lang.toLowerCase().startsWith(targetLang));
-  const pool = langMatches.length > 0 ? langMatches : voices;
-
-  const femaleHints =
-    /female|zira|aria|jenny|samantha|karen|moira|sonia|natasha|libby|google uk english female|tanisha|nabanita/i;
-  const maleHints = /male|david|mark|guy|ryan|daniel|george|james|pradeep|bashkar/i;
-  const wanted = gender === 'male' ? maleHints : femaleHints;
-
-  return (
-    pool.find((v) => wanted.test(v.name) && v.localService) ||
-    pool.find((v) => wanted.test(v.name)) ||
-    pool.find((v) => v.localService) ||
-    pool[0] ||
-    null
-  );
-}
+// Single-voice lock: browser speechSynthesis voice substitution is permanently disabled
+// so MONDAY never switches away from her single locked voice (gemini-3.8-flash-lite-tts · Kore).
 
 /**
  * Convert raw 16-bit little-endian signed PCM bytes into Float32 samples
@@ -137,12 +126,12 @@ export class StreamingSpeechQueue {
   private ttsFallbackUsed = false;
   private ttsProvider = 'none';
   private cloudCircuitBypassTurn = false;
+  private unavailableNotifiedTurn = false;
   private healthyCloudStreak = 0;
   private prefetchConcurrency = BASE_PREFETCH_CONCURRENCY;
 
   private activeSources = new Set<AudioBufferSourceNode>();
   private activeGain: GainNode | null = null;
-  private localUtteranceActive = false;
 
   constructor(private readonly cb: VoiceQueueCallbacks) {}
 
@@ -165,10 +154,8 @@ export class StreamingSpeechQueue {
     this.ttsFallbackUsed = false;
     this.ttsProvider = 'none';
     this.cloudCircuitBypassTurn = false;
-    this.prefetchConcurrency =
-      this.healthyCloudStreak >= HEALTHY_STREAK_FOR_PREFETCH_2
-        ? HEALTHY_PREFETCH_CONCURRENCY
-        : BASE_PREFETCH_CONCURRENCY;
+    this.unavailableNotifiedTurn = false;
+    this.prefetchConcurrency = BASE_PREFETCH_CONCURRENCY;
     return this.turnSeq;
   }
 
@@ -260,8 +247,7 @@ export class StreamingSpeechQueue {
       this.activeGain = null;
     }
 
-    if (this.localUtteranceActive || (typeof window !== 'undefined' && 'speechSynthesis' in window)) {
-      this.localUtteranceActive = false;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -277,11 +263,10 @@ export class StreamingSpeechQueue {
     return Math.max(0, Math.round(performance.now() - t0));
   }
 
-  private onCloudSuccess(): void {
+  private onCloudSuccess(_isFallbackModel = false): void {
+    // Keep sequential synthesis to preserve natural ordering and respect Free Tier RPM limits.
     this.healthyCloudStreak += 1;
-    if (this.healthyCloudStreak >= HEALTHY_STREAK_FOR_PREFETCH_2) {
-      this.prefetchConcurrency = HEALTHY_PREFETCH_CONCURRENCY;
-    }
+    this.prefetchConcurrency = BASE_PREFETCH_CONCURRENCY;
   }
 
   private onCloudFailure(tripTurnBypass: boolean): void {
@@ -338,18 +323,11 @@ export class StreamingSpeechQueue {
     }
 
     const vs = this.cb.getVoiceSettings();
-    const allowLocalFallback = vs.localTtsFallback !== false;
     const firstChunkTimeoutMs = resolveFirstChunkTimeoutMs(vs);
 
-    // Fast path: if cloud TTS already failed/timed out/circuit-opened on this turn, jump straight to local voice
-    if (this.cloudCircuitBypassTurn && allowLocalFallback) {
-      this.ttsFallbackUsed = true;
-      this.markPrepared(item, {
-        kind: 'local',
-        text: item.text,
-        provider: 'browser-speechSynthesis',
-        fallbackUsed: true,
-      });
+    // Single-voice lock: if the locked cloud voice failed/cooled down this turn, skip remaining sentences cleanly
+    if (this.cloudCircuitBypassTurn) {
+      this.markPrepared(item, { kind: 'skip' });
       return;
     }
 
@@ -369,13 +347,14 @@ export class StreamingSpeechQueue {
       }
     }, firstChunkTimeoutMs);
 
+    let isExpectedCooldown = false;
     try {
       const res = await this.cb.apiFetch('/api/tts/stream', {
         method: 'POST',
         body: JSON.stringify({
           text: item.text,
           languagePreference: vs.languagePreference,
-          gender: vs.gender || 'female',
+          gender: 'female',
         }),
         signal: item.controller.signal,
       });
@@ -413,23 +392,20 @@ export class StreamingSpeechQueue {
 
         const firstChunkHeader = Number(res.headers.get('X-TTS-First-Chunk-Ms') || 0);
         const modelHeader = res.headers.get('X-TTS-Model') || 'gemini-3.8-flash-lite-tts';
-        const fallbackHeader = res.headers.get('X-TTS-Fallback') === 'true';
+        const consistencyHeader = res.headers.get('X-Voice-Consistency') || 'primary-starting-point';
         const measuredMs =
           Number.isFinite(firstChunkHeader) && firstChunkHeader > 0
             ? firstChunkHeader
             : Math.round(performance.now() - tReqStart);
 
-        this.onCloudSuccess();
-        if (fallbackHeader) {
-          this.ttsFallbackUsed = true;
-        }
+        this.onCloudSuccess(false);
         this.markPrepared(item, {
           kind: 'stream',
           reader,
           firstChunk: firstRead.value,
           firstChunkMs: measuredMs,
-          provider: `${modelHeader}-stream`,
-          fallbackUsed: fallbackHeader,
+          provider: `${modelHeader} (${consistencyHeader})`,
+          fallbackUsed: false,
         });
         return;
       }
@@ -437,28 +413,16 @@ export class StreamingSpeechQueue {
       clearTimeout(timeoutId);
       const errBody = (await res.json().catch(() => ({}))) as {
         error?: string;
-        fallbackRecommended?: boolean;
         circuitOpen?: boolean;
       };
-      this.ttsFailures += 1;
-      const shouldBypassTurn =
-        Boolean(errBody.circuitOpen) ||
-        res.status === 429 ||
-        res.status === 503 ||
-        res.status === 504;
-      this.onCloudFailure(shouldBypassTurn);
+      isExpectedCooldown =
+        Boolean(errBody.circuitOpen) || res.status === 429 || res.status === 503 || res.status === 504;
+      this.onCloudFailure(isExpectedCooldown);
 
-      if (allowLocalFallback) {
-        this.ttsFallbackUsed = true;
-        this.markPrepared(item, {
-          kind: 'local',
-          text: item.text,
-          provider: 'browser-speechSynthesis',
-          fallbackUsed: true,
-        });
-        return;
-      }
-      throw new Error(errBody.error || `Cloud TTS HTTP ${res.status}`);
+      throw new Error(
+        errBody.error ||
+          `Voice synthesis is temporarily unavailable (HTTP ${res.status}). Single-voice lock active — no substitute voice used.`
+      );
     } catch (err) {
       clearTimeout(timeoutId);
       if (seq !== this.turnSeq || (item.controller.signal.aborted && !timedOut)) {
@@ -466,23 +430,16 @@ export class StreamingSpeechQueue {
         return;
       }
       const msg = timedOut
-        ? `Cloud TTS first chunk timed out after ${firstChunkTimeoutMs}ms`
+        ? `Voice synthesis is temporarily unavailable (timed out after ${firstChunkTimeoutMs}ms). Single-voice lock active — no substitute voice used.`
         : err instanceof Error
         ? err.message
-        : 'TTS stream error';
+        : 'Voice synthesis is temporarily unavailable. Single-voice lock active — no substitute voice used.';
       this.ttsFailures += 1;
       this.onCloudFailure(true);
-      if (allowLocalFallback) {
-        this.ttsFallbackUsed = true;
-        this.markPrepared(item, {
-          kind: 'local',
-          text: item.text,
-          provider: 'browser-speechSynthesis',
-          fallbackUsed: true,
-        });
-        return;
+      if (!this.unavailableNotifiedTurn) {
+        this.unavailableNotifiedTurn = true;
+        this.cb.onTtsFailure(msg, !(isExpectedCooldown || timedOut));
       }
-      this.cb.onTtsFailure(msg, true);
       this.markPrepared(item, { kind: 'skip' });
     }
   }
@@ -535,7 +492,7 @@ export class StreamingSpeechQueue {
         this.schedulePrefetch(seq);
 
         if (seq === this.turnSeq && !this.cb.isMutedOrStopped() && (this.items[this.nextPlayIdx] || !this.streamSealed)) {
-          await new Promise((r) => setTimeout(r, NATURAL_INTER_SENTENCE_PAUSE_MS));
+          await new Promise((r) => setTimeout(r, computeNaturalPauseMs(item.text)));
         }
       }
     } finally {
@@ -593,27 +550,56 @@ export class StreamingSpeechQueue {
 
     const gain = this.getOrCreateGain(ctx);
     const speed = Math.max(0.75, Math.min(1.35, this.cb.getVoiceSettings().speed));
+    const applyRate = Math.abs(speed - 1.0) >= 0.01;
 
     let carry: Uint8Array | null = null;
-    let scheduledEnd = ctx.currentTime + 0.03;
+    let pendingSamples: Float32Array[] = [];
+    let pendingCount = 0;
+    let startedAny = false;
+    let scheduledEnd = ctx.currentTime + 0.06;
     const endPromises: Array<Promise<void>> = [];
 
-    const scheduleChunk = (value: Uint8Array): void => {
-      const { samples, carry: nextCarry } = pcm16ChunkToFloat32(value, carry);
-      carry = nextCarry;
-      if (samples.length === 0) return;
+    const flushFrame = (isFinal: boolean): void => {
+      if (pendingCount === 0) return;
+      const outBuf = new ArrayBuffer(pendingCount * 4);
+      const merged = new Float32Array(outBuf);
+      let offset = 0;
+      for (const part of pendingSamples) {
+        merged.set(part, offset);
+        offset += part.length;
+      }
+      pendingSamples = [];
+      pendingCount = 0;
 
-      const buf = ctx.createBuffer(1, samples.length, PCM_SAMPLE_RATE);
-      buf.copyToChannel(samples, 0);
+      // Tiny cosine fade-in on very first frame & fade-out on final frame to eliminate pops/clicks
+      if (!startedAny) {
+        const fadeLen = Math.min(MICRO_FADE_SAMPLES, merged.length);
+        for (let i = 0; i < fadeLen; i += 1) {
+          merged[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeLen));
+        }
+      }
+      if (isFinal) {
+        const fadeLen = Math.min(MICRO_FADE_SAMPLES, merged.length);
+        for (let i = 0; i < fadeLen; i += 1) {
+          const idx = merged.length - 1 - i;
+          merged[idx] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeLen));
+        }
+      }
+
+      const buf = ctx.createBuffer(1, merged.length, PCM_SAMPLE_RATE);
+      buf.copyToChannel(merged, 0);
 
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      src.playbackRate.value = speed;
+      if (applyRate) {
+        src.playbackRate.value = speed;
+      }
       src.connect(gain);
 
-      const startAt = Math.max(ctx.currentTime + 0.015, scheduledEnd);
+      const startAt = Math.max(ctx.currentTime + 0.02, scheduledEnd);
       this.activeSources.add(src);
       this.notifySpeakingStart(provider, fallbackUsed);
+      startedAny = true;
 
       const p = new Promise<void>((resolve) => {
         src.onended = () => {
@@ -628,18 +614,34 @@ export class StreamingSpeechQueue {
       });
       endPromises.push(p);
       src.start(startAt);
-      scheduledEnd = startAt + buf.duration / speed;
+      scheduledEnd = startAt + buf.duration / (applyRate ? speed : 1.0);
+    };
+
+    const pushChunk = (value: Uint8Array): void => {
+      const { samples, carry: nextCarry } = pcm16ChunkToFloat32(value, carry);
+      carry = nextCarry;
+      if (samples.length === 0) return;
+      pendingSamples.push(samples);
+      pendingCount += samples.length;
+
+      const threshold = startedAny ? MIN_PLAY_FRAME_SAMPLES : INITIAL_JITTER_PREBUFFER_SAMPLES;
+      if (pendingCount >= threshold) {
+        flushFrame(false);
+      }
     };
 
     try {
       if (seq === this.turnSeq && !this.cb.isMutedOrStopped()) {
-        scheduleChunk(firstChunk);
+        pushChunk(firstChunk);
       }
       while (seq === this.turnSeq && !this.cb.isMutedOrStopped()) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.length === 0) continue;
-        scheduleChunk(value);
+        pushChunk(value);
+      }
+      if (seq === this.turnSeq && !this.cb.isMutedOrStopped()) {
+        flushFrame(true);
       }
       await Promise.all(endPromises);
     } finally {
@@ -686,37 +688,14 @@ export class StreamingSpeechQueue {
     });
   }
 
-  private async playLocalSpeech(seq: number, text: string): Promise<void> {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      this.cb.onTtsFailure('Local speech synthesis is unavailable in this browser.', false);
-      return;
+  private async playLocalSpeech(_seq: number, _text: string): Promise<void> {
+    // Permanently disabled under single-voice lock so browser voices never substitute for MONDAY.
+    if (!this.unavailableNotifiedTurn) {
+      this.unavailableNotifiedTurn = true;
+      this.cb.onTtsFailure(
+        'Voice synthesis is temporarily unavailable. Single-voice lock active — no substitute voice used.',
+        true
+      );
     }
-    if (seq !== this.turnSeq || this.cb.isMutedOrStopped()) return;
-
-    const vs = this.cb.getVoiceSettings();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = Math.max(0.75, Math.min(1.35, vs.speed));
-    utter.volume = Math.max(0, Math.min(1, vs.volume));
-    utter.lang = vs.languagePreference === 'bn-BD' ? 'bn-BD' : 'en-US';
-    const picked = pickLocalVoice(vs.languagePreference, vs.gender || 'female');
-    if (picked) utter.voice = picked;
-
-    this.localUtteranceActive = true;
-    this.notifySpeakingStart('browser-speechSynthesis', true);
-
-    await new Promise<void>((resolve) => {
-      utter.onend = () => {
-        this.localUtteranceActive = false;
-        resolve();
-      };
-      utter.onerror = (e) => {
-        this.localUtteranceActive = false;
-        if (e.error !== 'interrupted' && e.error !== 'canceled') {
-          this.cb.onTtsFailure(`Local voice fallback failed: ${e.error}`, false);
-        }
-        resolve();
-      };
-      window.speechSynthesis.speak(utter);
-    });
   }
 }

@@ -101,8 +101,8 @@ export function drainCompleteSentences(
       if (!atBoundary) continue;
 
       const candidate = buffer.slice(cursor, end);
-      // Avoid emitting ultra-short fragments (e.g. "Yes." alone) unless flushing or clearly standalone sentence end
-      if (candidate.trim().length < minChars && !flush && !/[!?]/.test(ch)) {
+      // Avoid emitting ultra-short fragments (e.g. "Sure thing.") alone when more text follows
+      if (candidate.trim().length < minChars && nextAfter !== undefined && !/[!?]/.test(ch)) {
         continue;
       }
 

@@ -1,5 +1,10 @@
 import type { GoogleGenAI } from '@google/genai';
-import type { EmotionContext, LanguagePreference, VoiceGender } from '../shared/types.js';
+import type {
+  EmotionContext,
+  LanguagePreference,
+  VoiceConsistencyStatus,
+  VoiceGender,
+} from '../shared/types.js';
 
 export interface SpeechSegment {
   text: string;
@@ -7,14 +12,17 @@ export interface SpeechSegment {
 }
 
 export interface VoiceSynthesisPlan {
-  voice: 'Kore' | 'Charon';
-  gender: VoiceGender;
+  voice: 'Kore';
+  gender: 'female';
+  identityLocked: true;
+  voiceConsistency: VoiceConsistencyStatus;
   language: 'en-US' | 'bn-BD';
   languageMode: 'en-US' | 'bn-BD' | 'mixed';
   emotion: EmotionContext;
   style: string;
   segments: SpeechSegment[];
   providerName: string;
+  omitLanguageLock: boolean;
 }
 
 export interface TtsSynthesisResult {
@@ -39,31 +47,26 @@ export interface TtsProvider {
 }
 
 /**
- * MONDAY's established original feminine voice identity.
- * Uses high-level vocal qualities (soft, warm, calming, soothing, confident,
- * elegant, naturally expressive, composed) without impersonating any individual.
+ * MONDAY's single permanent feminine voice identity — restored to the original
+ * pre-change vocal profile (`gemini-3.8-flash-lite-tts` + `Kore`).
+ * Never rotates voices, never fails over to a second model, and never substitutes
+ * a browser voice. Never clones, imitates, or reproduces any individual person.
  */
 export const MONDAY_VOICE_IDENTITY = {
+  id: 'monday-original-female',
+  permanentGender: 'female' as const,
   baseGeminiVoice: 'Kore' as const,
-  label: 'MONDAY Core Voice (Original Feminine Identity)',
+  lockedModelId: 'gemini-3.8-flash-lite-tts' as const,
+  label: 'MONDAY Original Feminine Voice (gemini-3.8-flash-lite-tts · Kore)',
   baselineStyle:
     'Warm, soft, calming, soothing, elegant and confident feminine voice with subtle natural warmth, smooth sentence endings, realistic gentle pacing and breaths, never robotic, never rushed, never overly cheerful or theatrical.',
 };
 
-export const MONDAY_VOICE_PROFILES: Record<
-  VoiceGender,
-  { voice: 'Kore' | 'Charon'; label: string; baselineStyle: string }
-> = {
+export const MONDAY_VOICE_PROFILES: Record<'female', { voice: 'Kore'; label: string; baselineStyle: string }> = {
   female: {
-    voice: 'Kore',
-    label: 'MONDAY Core Voice (Female)',
+    voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+    label: MONDAY_VOICE_IDENTITY.label,
     baselineStyle: MONDAY_VOICE_IDENTITY.baselineStyle,
-  },
-  male: {
-    voice: 'Charon',
-    label: 'MONDAY Core Voice (Male)',
-    baselineStyle:
-      'Calm, warm, reassuring, grounded and confident masculine voice with smooth sentence endings, realistic natural pacing and breaths, articulate and composed, never robotic, never rushed, never overly theatrical.',
   },
 };
 
@@ -101,9 +104,9 @@ export function detectLanguageProfile(
     languageMode = bnCount > 0 && enCount > 0 ? 'mixed' : 'en-US';
   } else if (preference === 'bn-BD') {
     languageMode = enCount > 0 && bnCount > 0 ? 'mixed' : 'bn-BD';
-  } else if (preference === 'mixed' || (bnCount > 0 && enCount > 0 && bnRatio > 0.1 && bnRatio < 0.9)) {
+  } else if (preference === 'mixed' || (bnCount > 0 && enCount > 0 && bnRatio > 0.08 && bnRatio < 0.92)) {
     languageMode = 'mixed';
-  } else if (bnRatio >= 0.9) {
+  } else if (bnRatio >= 0.92) {
     languageMode = 'bn-BD';
   } else {
     languageMode = 'en-US';
@@ -112,7 +115,6 @@ export function detectLanguageProfile(
   const primaryLanguage: 'en-US' | 'bn-BD' =
     languageMode === 'bn-BD' || (languageMode === 'mixed' && bnRatio >= 0.35) ? 'bn-BD' : 'en-US';
 
-  // Segment text by script runs so code-switched Bangla-English retains natural pronunciation cues
   const segments: SpeechSegment[] = [];
   const tokenRe = /([\u0980-\u09FF][\u0980-\u09FF\s.,!?।;:'"-]*)|([A-Za-z0-9][A-Za-z0-9\s.,!?/'":;-]*)/g;
   let match: RegExpExecArray | null;
@@ -135,10 +137,18 @@ export function detectLanguageProfile(
 
 export function inferEmotionContext(text: string): EmotionContext {
   const lower = text.toLowerCase();
-  if (/\b(emergency|critical|warning|halted|blocked|level 3|security alert|cannot be overridden|immediately|stop now)\b/.test(lower)) {
+  if (
+    /\b(emergency|critical|warning|halted|blocked|level 3|security alert|cannot be overridden|immediately|stop now)\b/.test(
+      lower
+    )
+  ) {
     return 'urgent';
   }
-  if (/\b(permission denied|without approval|boundary|authorization|irreversible|confirm explicitly|privacy|permanent)\b/.test(lower)) {
+  if (
+    /\b(permission denied|without approval|boundary|authorization|irreversible|confirm explicitly|privacy|permanent)\b/.test(
+      lower
+    )
+  ) {
     return 'serious';
   }
   if (/\b(sorry|unfortunately|failed|error|couldn't|unable to|exhausted|careful|be careful|risk)\b/.test(lower)) {
@@ -150,10 +160,18 @@ export function inferEmotionContext(text: string): EmotionContext {
   if (/\b(first,|step \d|click |open |select |run |make sure|to do this|here's how)\b/.test(lower)) {
     return 'instruction';
   }
-  if (/\b(api|cpu|ram|memory|websocket|token|scrypt|sha-256|architecture|latency|database|encryption|compile|protocol|bandwidth|kernel)\b/.test(lower)) {
+  if (
+    /\b(api|cpu|ram|memory|websocket|token|scrypt|sha-256|architecture|latency|database|encryption|compile|protocol|bandwidth|kernel)\b/.test(
+      lower
+    )
+  ) {
     return 'technical';
   }
-  if (/\b(you've got this|good call|well done|solid progress|great progress|ready whenever|cleanly|passed|nice work|smoothly)\b/.test(lower)) {
+  if (
+    /\b(you've got this|good call|well done|solid progress|great progress|ready whenever|cleanly|passed|nice work|smoothly)\b/.test(
+      lower
+    )
+  ) {
     return 'encouraging';
   }
   if (/\b(ha|haha|suppose|slightly dramatic|ironically|fair point|clever|bold move|not bad)\b/.test(lower)) {
@@ -162,34 +180,47 @@ export function inferEmotionContext(text: string): EmotionContext {
   return 'normal';
 }
 
+/**
+ * Return cleaned speech text unchanged for the restored single locked voice
+ * (`gemini-3.8-flash-lite-tts` + `Kore`) — no `<breath>` tag injection.
+ */
+export function prepareTextForExpressiveModel(text: string, _modelId: string): string {
+  return text.trim();
+}
+
 export function buildVoiceSynthesisPlan(
   text: string,
   preference: LanguagePreference = 'auto',
-  providerName = 'gemini-3.8-flash-lite-tts',
-  gender: VoiceGender = 'female'
+  _providerName: string = MONDAY_VOICE_IDENTITY.lockedModelId,
+  _ignoredGender?: VoiceGender
 ): VoiceSynthesisPlan {
   const { primaryLanguage, languageMode, segments } = detectLanguageProfile(text, preference);
   const emotion = inferEmotionContext(text);
-  const profile = MONDAY_VOICE_PROFILES[gender] || MONDAY_VOICE_PROFILES.female;
+  const profile = MONDAY_VOICE_PROFILES.female;
 
   const languageNote =
     languageMode === 'bn-BD'
-      ? 'Speak fluent, natural conversational Bangla with authentic rhythm and gentle intonation.'
+      ? 'Natural conversational Bangla with fluid rhythm and soft intonation.'
       : languageMode === 'mixed'
-      ? 'Speak natural code-switched Bangla and English smoothly, preserving accurate English pronunciation for technical terms and names inside Bangla sentences.'
-      : 'Speak fluent, natural conversational English with authentic cadence and smooth phrasing.';
+      ? 'Fluid Bangla-English code-switching with accurate pronunciation in both languages.'
+      : 'Natural conversational English with authentic cadence.';
 
+  const voiceConsistency: VoiceConsistencyStatus = 'primary-starting-point';
   const style = `${profile.baselineStyle} ${EMOTION_DIRECTIONS[emotion]} ${languageNote}`;
 
   return {
     voice: profile.voice,
-    gender,
+    gender: 'female',
+    identityLocked: true,
+    voiceConsistency,
     language: primaryLanguage,
     languageMode,
     emotion,
     style,
     segments,
-    providerName,
+    providerName: MONDAY_VOICE_IDENTITY.lockedModelId,
+    // Omit rigid single-language lock for mixed Bangla-English so phoneme switching stays fluid
+    omitLanguageLock: languageMode === 'mixed',
   };
 }
 
@@ -199,9 +230,15 @@ export class GeminiTtsProvider implements TtsProvider {
 
   constructor(
     private readonly audioAi: GoogleGenAI,
-    readonly modelId: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' = 'gemini-3.8-flash-lite-tts'
+    readonly modelId: 'gemini-3.8-flash-lite-tts' = MONDAY_VOICE_IDENTITY.lockedModelId
   ) {
     this.id = modelId;
+  }
+
+  private buildSpeechConfig(plan: VoiceSynthesisPlan): Array<{ voice: string; language?: string }> {
+    return plan.omitLanguageLock
+      ? [{ voice: plan.voice }]
+      : [{ language: plan.language, voice: plan.voice }];
   }
 
   async synthesize(
@@ -209,13 +246,14 @@ export class GeminiTtsProvider implements TtsProvider {
     plan: VoiceSynthesisPlan,
     signal?: AbortSignal
   ): Promise<{ audioBase64: string; mimeType: string }> {
+    const conditionedText = text.trim();
     const req = this.audioAi.interactions.create(
       {
         model: this.modelId,
         input: [
           {
             type: 'text',
-            text,
+            text: conditionedText,
             annotations: [
               {
                 type: 'speech_metadata',
@@ -226,12 +264,7 @@ export class GeminiTtsProvider implements TtsProvider {
         ],
         response_format: { type: 'audio' },
         generation_config: {
-          speech_config: [
-            {
-              language: plan.language,
-              voice: plan.voice,
-            },
-          ],
+          speech_config: this.buildSpeechConfig(plan),
         },
         store: false,
       },
@@ -254,13 +287,14 @@ export class GeminiTtsProvider implements TtsProvider {
     plan: VoiceSynthesisPlan,
     signal?: AbortSignal
   ): AsyncGenerator<{ data: Buffer; mimeType: string }, void, unknown> {
+    const conditionedText = text.trim();
     const stream = await this.audioAi.interactions.create(
       {
         model: this.modelId,
         input: [
           {
             type: 'text',
-            text,
+            text: conditionedText,
             annotations: [
               {
                 type: 'speech_metadata',
@@ -271,12 +305,7 @@ export class GeminiTtsProvider implements TtsProvider {
         ],
         response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: 24000 },
         generation_config: {
-          speech_config: [
-            {
-              language: plan.language,
-              voice: plan.voice,
-            },
-          ],
+          speech_config: this.buildSpeechConfig(plan),
         },
         stream: true,
         store: false,
@@ -300,10 +329,10 @@ export async function synthesizeWithProvider(
   provider: TtsProvider,
   text: string,
   preference: LanguagePreference = 'auto',
-  gender: VoiceGender = 'female',
+  _ignoredGender?: VoiceGender,
   signal?: AbortSignal
 ): Promise<TtsSynthesisResult> {
-  const plan = buildVoiceSynthesisPlan(text, preference, provider.id, gender);
+  const plan = buildVoiceSynthesisPlan(text, preference, provider.id, 'female');
   const audio = await provider.synthesize(text, plan, signal);
   return {
     audioBase64: audio.audioBase64,

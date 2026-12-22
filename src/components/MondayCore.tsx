@@ -212,31 +212,83 @@ export function MondayCore({
       ctx.fill();
 
       // Diagonal razor beam axis in 3D tilted standby mode (mirrors reference video 00:00 & 00:20)
-      if (curTilt > 0.05) {
-        const beamAlpha = curTilt * (st === 'stopped' ? 0.35 : 0.88);
+      if (curTilt > 0.004) {
+        const beamAlpha = curTilt * (st === 'stopped' ? 0.32 : 0.88);
+        const beamHalfLen = pulseR * 2.55;
         ctx.save();
         ctx.translate(cx, cy);
         ctx.rotate(-0.46);
-        const beamGrad = ctx.createLinearGradient(-pulseR * 2.4, 0, pulseR * 2.4, 0);
-        beamGrad.addColorStop(0, 'rgba(255, 31, 90, 0)');
-        beamGrad.addColorStop(0.28, `rgba(${accentMain}, ${beamAlpha * 0.65})`);
-        beamGrad.addColorStop(0.5, `rgba(255, 220, 232, ${beamAlpha})`);
-        beamGrad.addColorStop(0.72, `rgba(${accentMain}, ${beamAlpha * 0.65})`);
-        beamGrad.addColorStop(1, 'rgba(255, 31, 90, 0)');
-        ctx.strokeStyle = beamGrad;
-        ctx.lineWidth = Math.max(1.2, pulseR * 0.018);
-        ctx.beginPath();
-        ctx.moveTo(-pulseR * 2.4, 0);
-        ctx.lineTo(pulseR * 2.4, 0);
-        ctx.stroke();
+        ctx.globalCompositeOperation = 'lighter';
 
-        // Secondary glow pass
-        ctx.strokeStyle = `rgba(${accentMain}, ${beamAlpha * 0.25})`;
-        ctx.lineWidth = pulseR * 0.09;
+        // Helper for an optically seamless elliptical glow layer (no hard caps or rectangular edges)
+        const drawBeamGlow = (rx: number, ry: number, stops: Array<[number, string]>) => {
+          ctx.save();
+          ctx.scale(1, ry / rx);
+          const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+          for (const [offset, color] of stops) {
+            g.addColorStop(offset, color);
+          }
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 0, rx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        };
+
+        // 1. Wide soft atmospheric bloom
+        drawBeamGlow(beamHalfLen, Math.max(8, pulseR * 0.2), [
+          [0, `rgba(${accentMain}, ${beamAlpha * 0.22})`],
+          [0.24, `rgba(${accentMain}, ${beamAlpha * 0.13})`],
+          [0.52, `rgba(${accentMain}, ${beamAlpha * 0.05})`],
+          [0.78, `rgba(${accentMain}, ${beamAlpha * 0.015})`],
+          [1, `rgba(${accentMain}, 0)`],
+        ]);
+
+        // 2. Smooth mid-sheath beam
+        drawBeamGlow(beamHalfLen * 0.94, Math.max(3, pulseR * 0.068), [
+          [0, `rgba(${accentSoft}, ${beamAlpha * 0.38})`],
+          [0.22, `rgba(${accentMain}, ${beamAlpha * 0.24})`],
+          [0.52, `rgba(${accentMain}, ${beamAlpha * 0.08})`],
+          [0.8, `rgba(${accentMain}, ${beamAlpha * 0.02})`],
+          [1, `rgba(${accentMain}, 0)`],
+        ]);
+
+        // 3. Tight inner filament halo
+        drawBeamGlow(beamHalfLen * 0.86, Math.max(1.4, pulseR * 0.022), [
+          [0, `rgba(255, 232, 240, ${beamAlpha * 0.58})`],
+          [0.25, `rgba(${accentSoft}, ${beamAlpha * 0.34})`],
+          [0.58, `rgba(${accentMain}, ${beamAlpha * 0.11})`],
+          [1, `rgba(${accentMain}, 0)`],
+        ]);
+
+        // 4. Tapered lenticular razor core (smoothly pinches to zero at both tips)
+        const coreLen = beamHalfLen * 0.92;
+        const coreThick = Math.max(0.9, pulseR * 0.011);
+        const coreGrad = ctx.createLinearGradient(-coreLen, 0, coreLen, 0);
+        coreGrad.addColorStop(0, `rgba(${accentMain}, 0)`);
+        coreGrad.addColorStop(0.14, `rgba(${accentMain}, ${beamAlpha * 0.22})`);
+        coreGrad.addColorStop(0.32, `rgba(${accentSoft}, ${beamAlpha * 0.62})`);
+        coreGrad.addColorStop(0.45, `rgba(255, 224, 234, ${beamAlpha * 0.9})`);
+        coreGrad.addColorStop(0.5, `rgba(255, 244, 248, ${beamAlpha})`);
+        coreGrad.addColorStop(0.55, `rgba(255, 224, 234, ${beamAlpha * 0.9})`);
+        coreGrad.addColorStop(0.68, `rgba(${accentSoft}, ${beamAlpha * 0.62})`);
+        coreGrad.addColorStop(0.86, `rgba(${accentMain}, ${beamAlpha * 0.22})`);
+        coreGrad.addColorStop(1, `rgba(${accentMain}, 0)`);
+        ctx.fillStyle = coreGrad;
         ctx.beginPath();
-        ctx.moveTo(-pulseR * 1.65, 0);
-        ctx.lineTo(pulseR * 1.65, 0);
-        ctx.stroke();
+        ctx.moveTo(-coreLen, 0);
+        ctx.quadraticCurveTo(0, -coreThick * 1.15, coreLen, 0);
+        ctx.quadraticCurveTo(0, coreThick * 1.15, -coreLen, 0);
+        ctx.closePath();
+        ctx.fill();
+
+        // 5. Subtle central optical hotspot
+        drawBeamGlow(pulseR * 0.34, Math.max(2, pulseR * 0.04), [
+          [0, `rgba(255, 245, 248, ${beamAlpha * 0.52})`],
+          [0.35, `rgba(${accentSoft}, ${beamAlpha * 0.2})`],
+          [1, `rgba(${accentMain}, 0)`],
+        ]);
+
         ctx.restore();
       }
 

@@ -78,9 +78,7 @@ import {
   PRIMARY_TTS_MODEL,
   SEARCH_PROVIDER_ID,
   SECONDARY_TEXT_MODEL,
-  SECONDARY_TTS_MODEL,
   TEXT_MODEL_ORDER,
-  TTS_PROVIDER_ID,
   canAttemptProvider,
   classifyFailure,
   extractHttpStatus,
@@ -91,6 +89,7 @@ import {
   isAbortError,
   isQuotaOrOverloadError,
   isTimeoutError,
+  markProviderAttemptDispatched,
   patchClientTiming,
   recordPipelineSample,
   recordProviderFailure,
@@ -147,10 +146,9 @@ const audioAi = new GoogleGenAI({
   },
 });
 
-// Primary + secondary cloud TTS providers with browser speechSynthesis as final fallback.
+// Single permanent locked cloud TTS provider (no second model failover, no browser voice substitution).
 const ttsProviders: Record<TtsModelId, GeminiTtsProvider> = {
   [PRIMARY_TTS_MODEL]: new GeminiTtsProvider(audioAi, PRIMARY_TTS_MODEL),
-  [SECONDARY_TTS_MODEL]: new GeminiTtsProvider(audioAi, SECONDARY_TTS_MODEL),
 };
 
 // Primary/secondary text model routing backed by persistent circuit breakers (data/monday-health.json).
@@ -522,21 +520,17 @@ function loadState(): PersistedData {
         return true;
       });
 
-      const savedGender: VoiceGender =
-        parsed.config?.voiceSettings?.gender === 'male' ? 'male' : 'female';
+      // MONDAY is permanently a female AI assistant; migrate any legacy male/Charon state safely back.
       return {
         config: {
           ...base.config,
           ...(parsed.config || {}),
-          voice: savedGender === 'male' ? 'Charon' : MONDAY_VOICE_IDENTITY.baseGeminiVoice,
+          voice: MONDAY_VOICE_IDENTITY.baseGeminiVoice,
           voiceSettings: {
             ...base.config.voiceSettings!,
             ...(parsed.config?.voiceSettings || {}),
-            gender: savedGender,
-            localTtsFallback:
-              typeof parsed.config?.voiceSettings?.localTtsFallback === 'boolean'
-                ? parsed.config.voiceSettings.localTtsFallback
-                : true,
+            gender: 'female',
+            localTtsFallback: false,
             endpointSilenceMs:
               typeof parsed.config?.voiceSettings?.endpointSilenceMs === 'number' &&
               Number.isFinite(parsed.config.voiceSettings.endpointSilenceMs)
@@ -1023,17 +1017,14 @@ function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[],
       ? 'Language preference: English. Reply naturally in fluent conversational English unless the owner explicitly writes in Bangla.'
       : 'Language capability: You communicate fluently and naturally in English, Bangla (বাংলা), and mixed Bangla-English conversations. Match the language or natural mix the owner uses, keeping English technical terms and names accurate inside Bangla sentences.';
 
-  const genderPref: VoiceGender = db.config.voiceSettings?.gender === 'male' ? 'male' : 'female';
   const voiceIdentityLine =
-    genderPref === 'male'
-      ? `You are MONDAY, an original personal AI assistant with a calm, warm, reassuring, grounded, confident masculine voice identity.`
-      : `You are MONDAY, an original personal AI assistant with a calm, warm, soothing, confident, elegant feminine voice identity.`;
+    'You are MONDAY, permanently a female personal AI assistant with a soft, warm, soothing, calming, naturally feminine, elegant, confident, and composed voice identity.';
 
   return [
     voiceIdentityLine,
     `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
-    `Personality: poised, gentle yet strong, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
-    `Speech & delivery: Write for natural spoken conversation—smooth phrasing, natural pauses, crisp sentence endings, 2 to 4 sentences unless asked for deep detail. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or overly cheerful clichés.`,
+    `Personality: poised, gentle without being weak, confident without being aggressive, composed yet emotionally present, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
+    `Speech & delivery: Write for natural spoken conversation—warm phrasing, organic pauses and rhythm, smooth sentence endings, 2 to 4 sentences unless asked for deep detail. Never sound like an assistant reading generated text aloud. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or exaggerated cheerfulness.`,
     langGuidance,
     `Epistemic discipline: Treat unverified or user-reported memories carefully. Never invent statistics, citations, or confidence scores.`,
     `Safety boundaries are non-negotiable:`,
@@ -1206,11 +1197,12 @@ app.get('/api/commands/allowed', requireAuth, (_req, res) => {
 app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
   const body = req.body as Partial<MondayConfig>;
   const nextOwner = typeof body.ownerName === 'string' ? body.ownerName.trim().slice(0, 40) : undefined;
-  const allowedVoices: AssistantVoice[] = ['Kore', 'Zephyr', 'Charon', 'Fenrir', 'Puck'];
+  const allowedVoices: AssistantVoice[] = ['Kore'];
   const nextVoice = body.voice && allowedVoices.includes(body.voice) ? body.voice : undefined;
 
   if (nextOwner) db.config.ownerName = nextOwner;
-  if (nextVoice) db.config.voice = nextVoice;
+  // Permanent female voice identity: keep Kore as the evaluated technical starting point.
+  db.config.voice = nextVoice || MONDAY_VOICE_IDENTITY.baseGeminiVoice;
   if (typeof body.ttsEnabled === 'boolean') db.config.ttsEnabled = body.ttsEnabled;
   if (typeof body.autoSpeak === 'boolean') db.config.autoSpeak = body.autoSpeak;
   if (typeof body.personalityNote === 'string') {
@@ -1221,13 +1213,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
     const cur: VoiceSettings = db.config.voiceSettings || { ...DEFAULT_CONFIG.voiceSettings! };
     const patch = body.voiceSettings as Partial<VoiceSettings>;
     const allowedLangs: LanguagePreference[] = ['auto', 'en-US', 'bn-BD', 'mixed'];
-    const nextGender: VoiceGender =
-      patch.gender === 'male' || patch.gender === 'female'
-        ? patch.gender
-        : cur.gender === 'male'
-        ? 'male'
-        : 'female';
-    db.config.voice = nextGender === 'male' ? 'Charon' : 'Kore';
+    db.config.voice = MONDAY_VOICE_IDENTITY.baseGeminiVoice;
     db.config.voiceSettings = {
       speed:
         typeof patch.speed === 'number' && Number.isFinite(patch.speed)
@@ -1241,7 +1227,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
         patch.languagePreference && allowedLangs.includes(patch.languagePreference)
           ? patch.languagePreference
           : cur.languagePreference,
-      gender: nextGender,
+      gender: 'female',
       wakeWordEnabled:
         typeof patch.wakeWordEnabled === 'boolean' ? patch.wakeWordEnabled : cur.wakeWordEnabled,
       allowInterrupt:
@@ -1256,8 +1242,7 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
         typeof patch.preferredSpeakerId === 'string'
           ? patch.preferredSpeakerId.slice(0, 128)
           : cur.preferredSpeakerId,
-      localTtsFallback:
-        typeof patch.localTtsFallback === 'boolean' ? patch.localTtsFallback : cur.localTtsFallback ?? true,
+      localTtsFallback: false,
       endpointSilenceMs:
         typeof patch.endpointSilenceMs === 'number' && Number.isFinite(patch.endpointSilenceMs)
           ? Math.max(500, Math.min(2200, Math.round(patch.endpointSilenceMs)))
@@ -2618,7 +2603,7 @@ app.post('/api/chat/stream', requireAuth, async (req: AuthedRequest, res) => {
           sentenceBuf += event.delta.text;
           writeEvent('delta', { text: event.delta.text });
 
-          const drained = drainCompleteSentences(sentenceBuf, { flush: false, minChars: 16, maxChars: 190 });
+          const drained = drainCompleteSentences(sentenceBuf, { flush: false, minChars: 48, maxChars: 340 });
           sentenceBuf = drained.remainder;
           for (const s of drained.sentences) {
             writeEvent('sentence', { index: sentenceIdx++, text: s });
@@ -3326,12 +3311,31 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
   }
 });
 
-// Real Gemini TTS Endpoint (audioAi on v1beta) with primary -> secondary failover & persistent circuit breakers
+function formatRetryWait(seconds: number): string {
+  const s = Math.max(1, Math.round(seconds));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  }
+  return `${s}s`;
+}
+
+// Single Locked Gemini TTS Endpoint (gemini-3.8-flash-lite-tts · Kore — zero model/voice substitution)
 app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
   const ip = getClientIp(req);
   const limit = ttsLimiter.allow(`tts:${ip}`);
   if (!limit.allowed) {
-    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.`, fallbackRecommended: true });
+    res.status(429).json({
+      error: `Voice synthesis is temporarily unavailable (rate limit, retry in ${formatRetryWait(limit.retryAfterSec)}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
+      retryInSec: limit.retryAfterSec,
+    });
     return;
   }
 
@@ -3345,19 +3349,22 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
   if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.', fallbackRecommended: true });
+    res.status(503).json({
+      error: 'Voice synthesis is temporarily unavailable (GEMINI_API_KEY not configured). Single-voice lock active — no substitute voice used.',
+      fallbackRecommended: false,
+    });
     return;
   }
 
   const orderedTts = getOrderedTtsModels();
   if (orderedTts.length === 0) {
-    const primaryGate = canAttemptProvider(TTS_PROVIDER_ID);
-    const secondaryGate = canAttemptProvider(SECONDARY_TTS_MODEL);
-    const bestRetry = Math.min(primaryGate.retryInSec || 60, secondaryGate.retryInSec || 60);
-    const reason = primaryGate.cooldownReason || secondaryGate.cooldownReason || 'overload';
+    const primaryGate = canAttemptProvider(PRIMARY_TTS_MODEL);
+    const bestRetry = primaryGate.retryInSec || 60;
+    const reason = primaryGate.cooldownReason || 'overload';
+    const reasonLabel = reason === 'daily-quota' ? 'daily quota reached' : reason;
     res.status(reason === 'daily-quota' || reason === 'rate-limit' ? 429 : 503).json({
-      error: `Cloud TTS cooling down (${reason}, retry in ${bestRetry}s).`,
-      fallbackRecommended: true,
+      error: `Voice synthesis is temporarily unavailable (${reasonLabel}, retry in ${formatRetryWait(bestRetry)}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
       circuitOpen: true,
       cooldownReason: reason,
       retryInSec: bestRetry,
@@ -3376,12 +3383,7 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
     typeof reqLang === 'string' && validLangs.has(reqLang)
       ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
       : db.config.voiceSettings?.languagePreference || 'auto';
-  const genderPref: VoiceGender =
-    req.body?.gender === 'male' || req.body?.gender === 'female'
-      ? req.body.gender
-      : db.config.voiceSettings?.gender === 'male'
-      ? 'male'
-      : 'female';
+  const genderPref: VoiceGender = 'female';
 
   let lastErr: unknown = new Error('No cloud TTS model available.');
   let lastReason: string | null = null;
@@ -3400,19 +3402,24 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
     const t0 = Date.now();
 
     try {
+      markProviderAttemptDispatched(modelId);
       const result = await synthesizeWithProvider(provider, text, langPref, genderPref, controller.signal);
       const elapsed = Date.now() - t0;
       recordProviderSuccess(modelId, elapsed);
       console.log(
-        `[MONDAY TTS] OK model=${modelId} fallback=${fallbackUsed} in ${elapsed}ms voice=${result.plan.voice}/${result.plan.gender} lang=${result.plan.languageMode} emotion=${result.plan.emotion} b64len=${result.audioBase64.length}`
+        `[MONDAY TTS] OK model=${modelId} fallback=${fallbackUsed} consistency=${result.plan.voiceConsistency} in ${elapsed}ms voice=${result.plan.voice}/female lang=${result.plan.languageMode} emotion=${result.plan.emotion} b64len=${result.audioBase64.length}`
       );
       res.setHeader('X-TTS-Model', modelId);
       res.setHeader('X-TTS-Fallback', String(fallbackUsed));
+      res.setHeader('X-Voice-Identity', MONDAY_VOICE_IDENTITY.id);
+      res.setHeader('X-Voice-Consistency', result.plan.voiceConsistency);
       res.json({
         audioBase64: result.audioBase64,
         mimeType: result.mimeType,
         voice: result.plan.voice,
-        gender: result.plan.gender,
+        gender: 'female',
+        identityLocked: true,
+        voiceConsistency: result.plan.voiceConsistency,
         emotion: result.plan.emotion,
         language: result.plan.language,
         languageMode: result.plan.languageMode,
@@ -3447,28 +3454,74 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
           ? 503
           : recorded.statusCode || 502;
       const msg = effectiveErr instanceof Error ? effectiveErr.message : 'TTS generation failed.';
-      console.error(`[MONDAY TTS] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+      if (recorded.reason === 'daily-quota' || recorded.reason === 'rate-limit' || recorded.reason === 'overload') {
+        console.warn(`[MONDAY TTS] Fallback model=${modelId} status=${lastStatus} reason=${recorded.reason}: ${msg}`);
+      } else {
+        console.error(`[MONDAY TTS] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+      }
     } finally {
       cleanup();
     }
   }
 
   if (!res.headersSent) {
+    const msg = lastErr instanceof Error ? lastErr.message : 'TTS generation failed.';
     res.status(lastStatus).json({
-      error: lastErr instanceof Error ? lastErr.message : 'TTS generation failed.',
-      fallbackRecommended: true,
+      error: `Voice synthesis is temporarily unavailable (${msg}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
       circuitOpen: true,
       cooldownReason: lastReason,
     });
   }
 });
 
-// Low-latency Streaming TTS Endpoint (primary -> secondary raw L16 PCM 24kHz mono 16-bit LE failover)
+// Bounded in-memory PCM cache for repeated short phrases (avoids burning Free Tier TTS quota)
+const TTS_CACHE_MAX_ENTRIES = 24;
+const TTS_CACHE_MAX_BYTES = 512 * 1024;
+const TTS_CACHE_TTL_MS = 10 * 60 * 1000;
+interface TtsCacheEntry {
+  pcm: Buffer;
+  modelId: string;
+  voice: string;
+  emotion: string;
+  createdAt: number;
+}
+const ttsStreamCache = new Map<string, TtsCacheEntry>();
+
+function getCachedTtsPcm(key: string): TtsCacheEntry | null {
+  const entry = ttsStreamCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > TTS_CACHE_TTL_MS) {
+    ttsStreamCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  ttsStreamCache.delete(key);
+  ttsStreamCache.set(key, entry);
+  return entry;
+}
+
+function setCachedTtsPcm(key: string, entry: TtsCacheEntry): void {
+  if (entry.pcm.length === 0 || entry.pcm.length > TTS_CACHE_MAX_BYTES) return;
+  if (ttsStreamCache.has(key)) ttsStreamCache.delete(key);
+  ttsStreamCache.set(key, entry);
+  while (ttsStreamCache.size > TTS_CACHE_MAX_ENTRIES) {
+    const oldest = ttsStreamCache.keys().next().value;
+    if (oldest) ttsStreamCache.delete(oldest);
+    else break;
+  }
+}
+
+// Low-latency Single-Voice Streaming TTS Endpoint (gemini-3.8-flash-lite-tts · Kore — zero model/voice substitution)
 app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
   const ip = getClientIp(req);
   const limit = ttsLimiter.allow(`tts:${ip}`);
   if (!limit.allowed) {
-    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.`, fallbackRecommended: true });
+    res.status(429).json({
+      error: `Voice synthesis is temporarily unavailable (rate limit, retry in ${formatRetryWait(limit.retryAfterSec)}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
+      retryInSec: limit.retryAfterSec,
+    });
     return;
   }
 
@@ -3482,19 +3535,50 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
   if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.', fallbackRecommended: true });
+    res.status(503).json({
+      error: 'Voice synthesis is temporarily unavailable (GEMINI_API_KEY not configured). Single-voice lock active — no substitute voice used.',
+      fallbackRecommended: false,
+    });
+    return;
+  }
+
+  const reqLang = req.body?.languagePreference;
+  const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
+  const langPref =
+    typeof reqLang === 'string' && validLangs.has(reqLang)
+      ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
+      : db.config.voiceSettings?.languagePreference || 'auto';
+  const genderPref: VoiceGender = 'female';
+
+  // Serve cached PCM instantly ONLY when it matches the single locked model & voice
+  const cacheKey = `${PRIMARY_TTS_MODEL}:${MONDAY_VOICE_IDENTITY.baseGeminiVoice}:${langPref}:${text.toLowerCase().replace(/\s+/g, ' ')}`;
+  const cached = getCachedTtsPcm(cacheKey);
+  if (cached && cached.modelId === PRIMARY_TTS_MODEL && cached.voice === MONDAY_VOICE_IDENTITY.baseGeminiVoice) {
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Audio-Format', 'audio/l16;rate=24000;channels=1');
+    res.setHeader('X-Voice-Name', cached.voice);
+    res.setHeader('X-Voice-Emotion', cached.emotion);
+    res.setHeader('X-Voice-Identity', MONDAY_VOICE_IDENTITY.id);
+    res.setHeader('X-Voice-Consistency', 'primary-starting-point');
+    res.setHeader('X-TTS-Model', PRIMARY_TTS_MODEL);
+    res.setHeader('X-TTS-Fallback', 'false');
+    res.setHeader('X-TTS-Cache', 'hit');
+    res.setHeader('X-TTS-First-Chunk-Ms', '1');
+    res.setHeader('Cache-Control', 'no-store');
+    res.flushHeaders?.();
+    res.end(cached.pcm);
     return;
   }
 
   const orderedTts = getOrderedTtsModels();
   if (orderedTts.length === 0) {
-    const primaryGate = canAttemptProvider(TTS_PROVIDER_ID);
-    const secondaryGate = canAttemptProvider(SECONDARY_TTS_MODEL);
-    const bestRetry = Math.min(primaryGate.retryInSec || 60, secondaryGate.retryInSec || 60);
-    const reason = primaryGate.cooldownReason || secondaryGate.cooldownReason || 'overload';
+    const primaryGate = canAttemptProvider(PRIMARY_TTS_MODEL);
+    const bestRetry = primaryGate.retryInSec || 60;
+    const reason = primaryGate.cooldownReason || 'overload';
+    const reasonLabel = reason === 'daily-quota' ? 'daily quota reached' : reason;
     res.status(reason === 'daily-quota' || reason === 'rate-limit' ? 429 : 503).json({
-      error: `Cloud TTS cooling down (${reason}, retry in ${bestRetry}s).`,
-      fallbackRecommended: true,
+      error: `Voice synthesis is temporarily unavailable (${reasonLabel}, retry in ${formatRetryWait(bestRetry)}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
       circuitOpen: true,
       cooldownReason: reason,
       retryInSec: bestRetry,
@@ -3506,19 +3590,6 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
   res.on('close', () => {
     if (!res.writableEnded) clientAbort.abort();
   });
-
-  const reqLang = req.body?.languagePreference;
-  const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
-  const langPref =
-    typeof reqLang === 'string' && validLangs.has(reqLang)
-      ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
-      : db.config.voiceSettings?.languagePreference || 'auto';
-  const genderPref: VoiceGender =
-    req.body?.gender === 'male' || req.body?.gender === 'female'
-      ? req.body.gender
-      : db.config.voiceSettings?.gender === 'male'
-      ? 'male'
-      : 'female';
 
   let lastErr: unknown = new Error('No cloud TTS model available.');
   let lastReason: string | null = null;
@@ -3538,12 +3609,15 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
     const t0 = Date.now();
     let firstChunkMs: number | null = null;
     let totalBytes = 0;
+    const cacheChunks: Buffer[] = [];
+    let canCache = true;
 
     try {
       if (!provider.synthesizeStream) {
         throw new Error('Streaming synthesis unavailable on active TTS provider.');
       }
 
+      markProviderAttemptDispatched(modelId);
       const gen = provider.synthesizeStream(text, plan, controller.signal);
       const first = await gen.next();
       if (first.done || !first.value) {
@@ -3556,19 +3630,41 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
       res.setHeader('X-Audio-Format', 'audio/l16;rate=24000;channels=1');
       res.setHeader('X-Voice-Name', plan.voice);
       res.setHeader('X-Voice-Emotion', plan.emotion);
+      res.setHeader('X-Voice-Identity', MONDAY_VOICE_IDENTITY.id);
+      res.setHeader('X-Voice-Consistency', plan.voiceConsistency);
       res.setHeader('X-TTS-Model', modelId);
       res.setHeader('X-TTS-Fallback', String(fallbackUsed));
+      res.setHeader('X-TTS-Cache', 'miss');
       res.setHeader('X-TTS-First-Chunk-Ms', String(firstChunkMs));
       res.setHeader('Cache-Control', 'no-store');
       res.flushHeaders?.();
 
-      res.write(first.value.data);
-      totalBytes += first.value.data.length;
+      const firstBuf = Buffer.from(first.value.data);
+      res.write(firstBuf);
+      totalBytes += firstBuf.length;
+      if (totalBytes <= TTS_CACHE_MAX_BYTES) cacheChunks.push(firstBuf);
+      else canCache = false;
 
       for await (const chunk of gen) {
-        if (clientAbort.signal.aborted || res.writableEnded) break;
-        res.write(chunk.data);
-        totalBytes += chunk.data.length;
+        if (clientAbort.signal.aborted || res.writableEnded) {
+          canCache = false;
+          break;
+        }
+        const buf = Buffer.from(chunk.data);
+        res.write(buf);
+        totalBytes += buf.length;
+        if (canCache && totalBytes <= TTS_CACHE_MAX_BYTES) cacheChunks.push(buf);
+        else canCache = false;
+      }
+
+      if (canCache && cacheChunks.length > 0 && !clientAbort.signal.aborted) {
+        setCachedTtsPcm(cacheKey, {
+          pcm: Buffer.concat(cacheChunks),
+          modelId,
+          voice: plan.voice,
+          emotion: plan.emotion,
+          createdAt: Date.now(),
+        });
       }
 
       console.log(
@@ -3602,7 +3698,11 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
           ? 503
           : recorded.statusCode || 502;
       const msg = effectiveErr instanceof Error ? effectiveErr.message : 'TTS stream failed.';
-      console.error(`[MONDAY TTS Stream] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+      if (recorded.reason === 'daily-quota' || recorded.reason === 'rate-limit' || recorded.reason === 'overload') {
+        console.warn(`[MONDAY TTS Stream] Fallback model=${modelId} status=${lastStatus} reason=${recorded.reason}: ${msg}`);
+      } else {
+        console.error(`[MONDAY TTS Stream] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+      }
       if (res.headersSent) {
         if (!res.writableEnded) res.end();
         return;
@@ -3613,9 +3713,10 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
   }
 
   if (!res.headersSent) {
+    const msg = lastErr instanceof Error ? lastErr.message : 'TTS stream failed.';
     res.status(lastStatus).json({
-      error: lastErr instanceof Error ? lastErr.message : 'TTS stream failed.',
-      fallbackRecommended: true,
+      error: `Voice synthesis is temporarily unavailable (${msg}). Single-voice lock active — no substitute voice used.`,
+      fallbackRecommended: false,
       circuitOpen: true,
       cooldownReason: lastReason,
     });

@@ -88,7 +88,7 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   listeningMode: 'push-to-talk',
   preferredMicId: '',
   preferredSpeakerId: '',
-  localTtsFallback: true,
+  localTtsFallback: false,
   endpointSilenceMs: 900,
   ttsFirstChunkTimeoutMs: 3000,
 };
@@ -739,18 +739,16 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                   MONDAY Voice Core
                 </span>
                 <span className="font-mono text-[10px] text-[#ff8aa8]">
-                  Single Identity · {state.config.voice}
+                  gemini-3.8-flash-lite-tts · Kore
                 </span>
               </div>
 
               <div className="border border-slate-800/90 bg-[#070b14] p-3 space-y-1">
                 <p className="text-[12px] text-slate-100 font-medium">
-                  {(voiceSettings.gender || 'female') === 'male'
-                    ? 'Calm, warm, composed masculine voice'
-                    : 'Soft, warm, composed feminine voice'}
+                  Original feminine voice · Single locked identity
                 </p>
                 <p className="text-[11px] text-slate-400 leading-snug">
-                  Consistent delivery across 9 contexts (normal, technical, question, instruction, amused, concerned, serious, encouraging, urgent) with English, Bangla, and mixed-script pacing.
+                  Restored original voice profile — soft, warm, soothing, calm, and naturally feminine. No second model failover and no browser voice substitution. If the voice service is temporarily unavailable, speech pauses instead of switching voices.
                 </p>
               </div>
 
@@ -765,33 +763,12 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                 </button>
               </div>
 
-              {/* Voice Gender Preference Toggle */}
+              {/* Permanent Female Identity */}
               <div className="flex items-center justify-between">
-                <span className="text-[13px] text-slate-200">Voice Gender</span>
-                <div className="flex gap-1" role="group" aria-label="Voice gender preference">
-                  {(['female', 'male'] as VoiceGender[]).map((genderOpt) => {
-                    const active = (voiceSettings.gender || 'female') === genderOpt;
-                    return (
-                      <button
-                        key={genderOpt}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() =>
-                          void props.onUpdateConfig({
-                            voice: genderOpt === 'male' ? 'Charon' : 'Kore',
-                            voiceSettings: {
-                              ...voiceSettings,
-                              gender: genderOpt,
-                            },
-                          })
-                        }
-                        className={`hud-btn text-[10px] ${active ? 'hud-btn-active' : 'opacity-70'}`}
-                      >
-                        {genderOpt === 'female' ? 'Female' : 'Male'}
-                      </button>
-                    );
-                  })}
-                </div>
+                <span className="text-[13px] text-slate-200">Voice Identity</span>
+                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#ff8aa8]">
+                  Female · Permanently Locked
+                </span>
               </div>
 
               {/* Language Preference */}
@@ -915,20 +892,14 @@ export function DesktopPanels(props: DesktopPanelsProps) {
 
                 <div className="flex items-center justify-between">
                   <div className="min-w-0 pr-2">
-                    <p className="text-[12px] text-slate-200">Local Voice Fallback</p>
+                    <p className="text-[12px] text-slate-200">Voice Substitution</p>
                     <p className="text-[10px] text-slate-500">
-                      Switches to local browser speech only if cloud TTS fails or hits quota
+                      Disabled — never switches to another model or browser voice
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      patchVoiceSettings({ localTtsFallback: voiceSettings.localTtsFallback === false })
-                    }
-                    className={`hud-btn ${voiceSettings.localTtsFallback !== false ? 'hud-btn-active' : ''}`}
-                  >
-                    {voiceSettings.localTtsFallback !== false ? 'On' : 'Off'}
-                  </button>
+                  <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#ff8aa8]">
+                    Locked Off
+                  </span>
                 </div>
 
                 <label className="block space-y-1 pt-0.5">
