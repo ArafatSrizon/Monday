@@ -1,7 +1,69 @@
-const { app, BrowserWindow, Menu, Tray, nativeImage, shell } = require('electron');
-const { spawn } = require('node:child_process');
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain } = require('electron');
+const { spawn, execFile } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
+
+const ALLOWED_HOST_APPS = {
+  notepad: { win: 'notepad.exe', mac: 'TextEdit', linux: 'gedit' },
+  calc: { win: 'calc.exe', mac: 'Calculator', linux: 'gnome-calculator' },
+  calculator: { win: 'calc.exe', mac: 'Calculator', linux: 'gnome-calculator' },
+  explorer: { win: 'explorer.exe', mac: 'Finder', linux: 'nautilus' },
+  files: { win: 'explorer.exe', mac: 'Finder', linux: 'nautilus' },
+  'file explorer': { win: 'explorer.exe', mac: 'Finder', linux: 'nautilus' },
+  cmd: { win: 'cmd.exe', mac: 'Terminal', linux: 'x-terminal-emulator' },
+  terminal: { win: 'wt.exe', mac: 'Terminal', linux: 'x-terminal-emulator' },
+  powershell: { win: 'powershell.exe', mac: 'Terminal', linux: 'x-terminal-emulator' },
+  taskmgr: { win: 'taskmgr.exe', mac: 'Activity Monitor', linux: 'gnome-system-monitor' },
+  'task manager': { win: 'taskmgr.exe', mac: 'Activity Monitor', linux: 'gnome-system-monitor' },
+  chrome: { win: 'chrome.exe', mac: 'Google Chrome', linux: 'google-chrome' },
+  edge: { win: 'msedge.exe', mac: 'Microsoft Edge', linux: 'microsoft-edge' },
+  code: { win: 'code', mac: 'Visual Studio Code', linux: 'code' },
+  vscode: { win: 'code', mac: 'Visual Studio Code', linux: 'code' },
+  'vs code': { win: 'code', mac: 'Visual Studio Code', linux: 'code' },
+  spotify: { url: 'spotify://' },
+  settings: { url: 'ms-settings:' },
+};
+
+ipcMain.handle('monday:allowed-apps', () => Object.keys(ALLOWED_HOST_APPS));
+
+ipcMain.handle('monday:open-external', async (_event, rawUrl) => {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      return { ok: false, error: 'Only http/https URLs may be opened.' };
+    }
+    await shell.openExternal(u.toString());
+    return { ok: true, url: u.toString() };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Invalid URL.' };
+  }
+});
+
+ipcMain.handle('monday:open-app', async (_event, rawName) => {
+  const key = String(rawName || '').trim().toLowerCase();
+  const entry = ALLOWED_HOST_APPS[key];
+  if (!entry) {
+    return { ok: false, error: `App "${key}" is not in the safe Windows host allowlist.` };
+  }
+  try {
+    if (entry.url) {
+      await shell.openExternal(entry.url);
+      return { ok: true, app: key };
+    }
+    if (process.platform === 'win32') {
+      const child = spawn(entry.win, [], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.unref();
+    } else if (process.platform === 'darwin') {
+      execFile('open', ['-a', entry.mac], () => {});
+    } else {
+      const child = spawn(entry.linux, [], { detached: true, stdio: 'ignore' });
+      child.unref();
+    }
+    return { ok: true, app: key };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to launch app.' };
+  }
+});
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT || 3000);

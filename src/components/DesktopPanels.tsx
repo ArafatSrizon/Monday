@@ -31,10 +31,12 @@ import type {
   MondayConfig,
   PermissionSettings,
   PipelineHealthSnapshot,
+  VoiceEngineMode,
   VoiceGender,
   VoiceSettings,
 } from '../../shared/types';
 import { isLocalWakeWordSupported, listAudioDevices, type AudioDeviceLists } from '../lib/localWakeWord';
+import { listCompatibleFemaleLocalVoices } from '../lib/voiceQueue';
 
 export type DrawerTab = 'history' | 'safety' | 'config' | 'android' | null;
 
@@ -88,7 +90,10 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   listeningMode: 'push-to-talk',
   preferredMicId: '',
   preferredSpeakerId: '',
-  localTtsFallback: false,
+  localTtsFallback: true,
+  voiceEngineMode: 'auto',
+  lockedLocalVoiceURI: '',
+  chimesEnabled: true,
   endpointSilenceMs: 900,
   ttsFirstChunkTimeoutMs: 3000,
 };
@@ -739,17 +744,75 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                   MONDAY Voice Core
                 </span>
                 <span className="font-mono text-[10px] text-[#ff8aa8]">
-                  gemini-3.8-flash-lite-tts · Kore
+                  Female · Free + Kore
                 </span>
               </div>
 
               <div className="border border-slate-800/90 bg-[#070b14] p-3 space-y-1">
                 <p className="text-[12px] text-slate-100 font-medium">
-                  Original feminine voice · Single locked identity
+                  Soft, sensual, gentle feminine voice
                 </p>
                 <p className="text-[11px] text-slate-400 leading-snug">
-                  Restored original voice profile — soft, warm, soothing, calm, and naturally feminine. No second model failover and no browser voice substitution. If the voice service is temporarily unavailable, speech pauses instead of switching voices.
+                  Zero quota waiting: automatically uses your best locked Neural Female browser voice (e.g. Microsoft Sonia Online) whenever Gemini TTS daily quota is exhausted. Male voices are permanently blocked.
                 </p>
+              </div>
+
+              {/* Voice Engine Mode */}
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+                  Voice Engine Mode
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto (Free)' },
+                      { id: 'free-neural', label: 'Free Only' },
+                      { id: 'cloud-only', label: 'Cloud Kore' },
+                    ] as Array<{ id: VoiceEngineMode; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patchVoiceSettings({ voiceEngineMode: opt.id })}
+                      className={`px-2 py-1.5 border font-mono text-[10px] text-center transition-colors ${
+                        (voiceSettings.voiceEngineMode || 'auto') === opt.id
+                          ? 'border-white bg-white/10 text-white'
+                          : 'border-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Locked Free Female Voice Picker */}
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[12px] text-slate-300 shrink-0" htmlFor="monday-free-voice-select">
+                  Free Female Voice
+                </label>
+                <select
+                  id="monday-free-voice-select"
+                  value={voiceSettings.lockedLocalVoiceURI || ''}
+                  onChange={(e) => {
+                    const uri = e.target.value;
+                    try {
+                      if (uri) localStorage.setItem('monday_locked_female_voice_uri', uri);
+                      else localStorage.removeItem('monday_locked_female_voice_uri');
+                    } catch {
+                      // ignore
+                    }
+                    patchVoiceSettings({ lockedLocalVoiceURI: uri });
+                  }}
+                  className="hud-btn bg-[#050911] max-w-[205px] truncate cursor-pointer"
+                >
+                  <option value="">Auto (Best Neural Female)</option>
+                  {listCompatibleFemaleLocalVoices().map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI}>
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="flex items-center justify-between">
@@ -760,6 +823,19 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                   className={`hud-btn ${state.config.ttsEnabled ? 'hud-btn-active' : ''}`}
                 >
                   {state.config.ttsEnabled ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] text-slate-200">HUD Chimes (SFX)</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    patchVoiceSettings({ chimesEnabled: voiceSettings.chimesEnabled === false })
+                  }
+                  className={`hud-btn ${voiceSettings.chimesEnabled !== false ? 'hud-btn-active' : ''}`}
+                >
+                  {voiceSettings.chimesEnabled !== false ? 'On' : 'Off'}
                 </button>
               </div>
 
@@ -892,13 +968,15 @@ export function DesktopPanels(props: DesktopPanelsProps) {
 
                 <div className="flex items-center justify-between">
                   <div className="min-w-0 pr-2">
-                    <p className="text-[12px] text-slate-200">Voice Substitution</p>
+                    <p className="text-[12px] text-slate-200">Male Voice Guard</p>
                     <p className="text-[10px] text-slate-500">
-                      Disabled — never switches to another model or browser voice
+                      {(voiceSettings.voiceEngineMode ?? 'auto') === 'cloud-only'
+                        ? 'Cloud-only female lock (Kore) — no browser substitute'
+                        : 'Female-only lock — male voices blocked across all fallbacks'}
                     </p>
                   </div>
                   <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#ff8aa8]">
-                    Locked Off
+                    Blocked
                   </span>
                 </div>
 

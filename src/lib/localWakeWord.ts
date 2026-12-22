@@ -64,13 +64,24 @@ export interface LocalWakeWordOptions {
   language?: string;
   cooldownMs?: number;
   shouldPause: () => boolean;
-  onWake: (matchedText: string) => void;
+  onWake: (matchedText: string, inlineCommand: string) => void;
   onStatus?: (status: 'active' | 'paused' | 'unavailable' | 'denied') => void;
 }
 
 // Conservative phonetic/typo set matched ONLY locally inside the browser SpeechRecognition buffer.
 // No audio or transcripts are ever streamed to the MONDAY host or Gemini while waiting for wake-word.
-const WAKE_WORD_REGEX = /\b(?:monday|manday|munday|mon day|hey monday|ok monday)\b/i;
+const WAKE_WORD_REGEX = /\b(?:hey\s+monday|ok\s+monday|okay\s+monday|monday|manday|munday|mon\s+day)\b[,\s:.!?-]*/i;
+
+export function extractWakeInlineCommand(transcript: string): string {
+  const match = WAKE_WORD_REGEX.exec(transcript);
+  if (!match) return '';
+  const after = transcript.slice(match.index + match[0].length).trim();
+  // Strip tiny filler words only if followed by nothing else
+  if (/^(?:yes|yeah|hi|hello|hey|please|boss|uh|um)[.!?]*$/i.test(after)) {
+    return '';
+  }
+  return after.length >= 3 ? after : '';
+}
 
 export interface LocalWakeWordController {
   start: () => void;
@@ -88,15 +99,17 @@ export function isLocalWakeWordSupported(): boolean {
 
 /**
  * Privacy-first local wake-word ("MONDAY") listener using the browser's on-device/browser
- * SpeechRecognition engine with strict cooldown debounce, pause gates during speaking/listening,
- * and zero streaming to the MONDAY backend or Gemini API.
+ * SpeechRecognition engine with fast cooldown debounce, inline command capture, pause gates
+ * during speaking/listening, and zero streaming to the MONDAY backend or Gemini API.
  */
 export function createLocalWakeWordController(options: LocalWakeWordOptions): LocalWakeWordController {
-  const cooldownMs = options.cooldownMs ?? 2800;
+  const cooldownMs = options.cooldownMs ?? 1100;
   let running = false;
   let lastTriggerAt = 0;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let recognition: WakeRecognitionLike | null = null;
+  let pendingInlineTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingWakeText = '';
 
   const getCtor = (): (new () => WakeRecognitionLike) | null => {
     if (typeof window === 'undefined') return null;
@@ -107,15 +120,19 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
     return w.SpeechRecognition || w.webkitSpeechRecognition || null;
   };
 
-  const clearRestart = () => {
+  const clearTimers = () => {
     if (restartTimer) {
       clearTimeout(restartTimer);
       restartTimer = null;
     }
+    if (pendingInlineTimer) {
+      clearTimeout(pendingInlineTimer);
+      pendingInlineTimer = null;
+    }
   };
 
   const scheduleRestart = (delayMs: number) => {
-    clearRestart();
+    if (restartTimer) clearTimeout(restartTimer);
     if (!running) return;
     restartTimer = setTimeout(() => {
       if (running) launch();
@@ -137,11 +154,26 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
     }
   };
 
+  const fireWake = (fullText: string) => {
+    const now = Date.now();
+    if (now - lastTriggerAt < cooldownMs) return;
+    lastTriggerAt = now;
+    pendingWakeText = '';
+    if (pendingInlineTimer) {
+      clearTimeout(pendingInlineTimer);
+      pendingInlineTimer = null;
+    }
+    const inlineCommand = extractWakeInlineCommand(fullText);
+    stopInstance();
+    options.onWake(fullText, inlineCommand);
+    scheduleRestart(inlineCommand ? 1400 : 900);
+  };
+
   const launch = () => {
     if (!running) return;
     if (options.shouldPause()) {
       options.onStatus?.('paused');
-      scheduleRestart(900);
+      scheduleRestart(350);
       return;
     }
 
@@ -166,13 +198,24 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
 
       const startIdx = typeof event.resultIndex === 'number' ? event.resultIndex : 0;
       for (let i = startIdx; i < event.results.length; i++) {
-        const transcript = (event.results[i]?.[0]?.transcript || '').trim();
+        const res = event.results[i];
+        const transcript = (res?.[0]?.transcript || '').trim();
         if (!transcript) continue;
         if (WAKE_WORD_REGEX.test(transcript)) {
-          lastTriggerAt = now;
-          stopInstance();
-          options.onWake(transcript);
-          scheduleRestart(cooldownMs);
+          const inline = extractWakeInlineCommand(transcript);
+          if (res.isFinal) {
+            fireWake(transcript);
+            return;
+          }
+          // Wait briefly on interim results so "Monday check my emails" captures the full command
+          // while saying just "Monday" still triggers almost instantly (~420ms).
+          pendingWakeText = transcript;
+          if (pendingInlineTimer) clearTimeout(pendingInlineTimer);
+          pendingInlineTimer = setTimeout(() => {
+            if (running && pendingWakeText && !options.shouldPause()) {
+              fireWake(pendingWakeText);
+            }
+          }, inline ? 650 : 420);
           return;
         }
       }
@@ -188,7 +231,7 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
       if (e.error === 'no-speech' || e.error === 'aborted') {
         return;
       }
-      scheduleRestart(1500);
+      scheduleRestart(900);
     };
 
     rec.onend = () => {
@@ -196,7 +239,7 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
         recognition = null;
       }
       if (running) {
-        scheduleRestart(600);
+        scheduleRestart(250);
       }
     };
 
@@ -204,7 +247,7 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
       rec.start();
       options.onStatus?.('active');
     } catch {
-      scheduleRestart(1200);
+      scheduleRestart(700);
     }
   };
 
@@ -216,8 +259,10 @@ export function createLocalWakeWordController(options: LocalWakeWordOptions): Lo
     },
     stop() {
       running = false;
-      clearRestart();
+      pendingWakeText = '';
+      clearTimers();
       stopInstance();
     },
   };
 }
+

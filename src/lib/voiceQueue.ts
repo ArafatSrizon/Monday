@@ -1,4 +1,4 @@
-import type { VoiceSettings } from '../../shared/types';
+import type { LanguagePreference, VoiceSettings } from '../../shared/types';
 
 export interface VoiceQueueCallbacks {
   getAudioContext: () => AudioContext | null;
@@ -72,8 +72,98 @@ function resolveFirstChunkTimeoutMs(vs: VoiceSettings): number {
   return DEFAULT_FIRST_CHUNK_TIMEOUT_MS;
 }
 
-// Single-voice lock: browser speechSynthesis voice substitution is permanently disabled
-// so MONDAY never switches away from her single locked voice (gemini-3.8-flash-lite-tts · Kore).
+const LOCKED_VOICE_STORAGE_KEY = 'monday_locked_female_voice_uri';
+
+const MALE_VOICE_REJECT_RE =
+  /\b(male|david|mark|guy|ryan|daniel|george|james|pradeep|bashkar|ravi|prabhat|hemant|alex|fred|aaron|nathan|tom|edward|oliver|arthur|andrew|christopher|eric|roger|steffan|brian|william|connor|sam|thomas|liam|jacob|noah|ethan|logan|lucas|dylan|adam|paul|peter|charles|richard|henry|alfie|harry|oscar|leo|arjun|madhur|mohan|surya|tanmay|nabakumar)\b/i;
+
+// Ranked warm, gentle, poised, British-first & neural female browser voices (zero quota, unlimited!)
+const FEMALE_PRIORITY_RANK: RegExp[] = [
+  /microsoft sonia online.*natural/i,
+  /microsoft libby online.*natural/i,
+  /microsoft maisie online.*natural/i,
+  /microsoft ava online.*natural/i,
+  /microsoft emma online.*natural/i,
+  /microsoft aria online.*natural/i,
+  /microsoft jenny online.*natural/i,
+  /microsoft michelle online.*natural/i,
+  /microsoft neerja online.*natural/i,
+  /microsoft tanisha online.*natural/i,
+  /microsoft nabanita online.*natural/i,
+  /google uk english female/i,
+  /\b(sonia|libby|serena|kate|martha|stephanie|ava|emma|aria|jenny|samantha|moira|tessa|karen|victoria|natasha|veena|neerja|heera|kavya|aditi|raveena|tanisha|nabanita|zira|hazel|susan|female)\b/i,
+];
+
+function getStoredLockedVoiceUri(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(LOCKED_VOICE_STORAGE_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function setStoredLockedVoiceUri(uri: string): void {
+  try {
+    if (typeof localStorage !== 'undefined' && uri) {
+      localStorage.setItem(LOCKED_VOICE_STORAGE_KEY, uri);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function listCompatibleFemaleLocalVoices(): Array<{ voiceURI: string; name: string; lang: string; score: number }> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  const voices = window.speechSynthesis.getVoices();
+  const out: Array<{ voiceURI: string; name: string; lang: string; score: number }> = [];
+  for (const v of voices) {
+    if (MALE_VOICE_REJECT_RE.test(v.name)) continue;
+    let rankIdx = FEMALE_PRIORITY_RANK.findIndex((re) => re.test(v.name));
+    if (rankIdx === -1) continue;
+    const isNatural = /natural|neural|online/i.test(v.name);
+    const score = (FEMALE_PRIORITY_RANK.length - rankIdx) * 10 + (isNatural ? 15 : 0);
+    out.push({ voiceURI: v.voiceURI, name: v.name, lang: v.lang, score });
+  }
+  return out.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Pick and lock ONE single verified female neural voice so MONDAY never switches
+ * between voices across sentences or sessions and never falls back to a male voice.
+ */
+export function pickLockedFemaleLocalVoice(
+  langPref: LanguagePreference,
+  explicitUri?: string
+): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+
+  // Respect explicit user-locked URI (or previously persisted lock) as long as it is female
+  const preferredUri = explicitUri || getStoredLockedVoiceUri();
+  if (preferredUri && langPref !== 'bn-BD') {
+    const pinned = voices.find((v) => v.voiceURI === preferredUri && !MALE_VOICE_REJECT_RE.test(v.name));
+    if (pinned) return pinned;
+  }
+
+  // For Bangla requests, prefer a verified Bangla female voice first
+  if (langPref === 'bn-BD') {
+    const bnFemale = voices.find(
+      (v) => v.lang.toLowerCase().startsWith('bn') && !MALE_VOICE_REJECT_RE.test(v.name)
+    );
+    if (bnFemale) return bnFemale;
+  }
+
+  const ranked = listCompatibleFemaleLocalVoices();
+  if (ranked.length > 0) {
+    const best = voices.find((v) => v.voiceURI === ranked[0].voiceURI) || null;
+    if (best) {
+      setStoredLockedVoiceUri(best.voiceURI);
+      return best;
+    }
+  }
+  return null;
+}
 
 /**
  * Convert raw 16-bit little-endian signed PCM bytes into Float32 samples
@@ -132,6 +222,7 @@ export class StreamingSpeechQueue {
 
   private activeSources = new Set<AudioBufferSourceNode>();
   private activeGain: GainNode | null = null;
+  private localUtteranceActive = false;
 
   constructor(private readonly cb: VoiceQueueCallbacks) {}
 
@@ -247,7 +338,8 @@ export class StreamingSpeechQueue {
       this.activeGain = null;
     }
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (this.localUtteranceActive || (typeof window !== 'undefined' && 'speechSynthesis' in window)) {
+      this.localUtteranceActive = false;
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -323,10 +415,21 @@ export class StreamingSpeechQueue {
     }
 
     const vs = this.cb.getVoiceSettings();
+    const engineMode = vs.voiceEngineMode || 'auto';
+    const allowFreeNeural = engineMode !== 'cloud-only';
     const firstChunkTimeoutMs = resolveFirstChunkTimeoutMs(vs);
 
-    // Single-voice lock: if the locked cloud voice failed/cooled down this turn, skip remaining sentences cleanly
-    if (this.cloudCircuitBypassTurn) {
+    // Free Neural Only mode OR already bypassed after quota/cooldown hit: speak instantly with zero quota wait!
+    if (engineMode === 'free-neural' || (this.cloudCircuitBypassTurn && allowFreeNeural)) {
+      this.markPrepared(item, {
+        kind: 'local',
+        text: item.text,
+        provider: 'free-neural-female',
+        fallbackUsed: engineMode !== 'free-neural',
+      });
+      return;
+    }
+    if (this.cloudCircuitBypassTurn && !allowFreeNeural) {
       this.markPrepared(item, { kind: 'skip' });
       return;
     }
@@ -421,7 +524,7 @@ export class StreamingSpeechQueue {
 
       throw new Error(
         errBody.error ||
-          `Voice synthesis is temporarily unavailable (HTTP ${res.status}). Single-voice lock active — no substitute voice used.`
+          `Voice synthesis is temporarily unavailable (HTTP ${res.status}).`
       );
     } catch (err) {
       clearTimeout(timeoutId);
@@ -429,13 +532,23 @@ export class StreamingSpeechQueue {
         this.markPrepared(item, { kind: 'skip' });
         return;
       }
-      const msg = timedOut
-        ? `Voice synthesis is temporarily unavailable (timed out after ${firstChunkTimeoutMs}ms). Single-voice lock active — no substitute voice used.`
-        : err instanceof Error
-        ? err.message
-        : 'Voice synthesis is temporarily unavailable. Single-voice lock active — no substitute voice used.';
       this.ttsFailures += 1;
       this.onCloudFailure(true);
+      if (allowFreeNeural) {
+        this.ttsFallbackUsed = true;
+        this.markPrepared(item, {
+          kind: 'local',
+          text: item.text,
+          provider: 'free-neural-female',
+          fallbackUsed: true,
+        });
+        return;
+      }
+      const msg = timedOut
+        ? `Voice synthesis is temporarily unavailable (timed out after ${firstChunkTimeoutMs}ms).`
+        : err instanceof Error
+        ? err.message
+        : 'Voice synthesis is temporarily unavailable.';
       if (!this.unavailableNotifiedTurn) {
         this.unavailableNotifiedTurn = true;
         this.cb.onTtsFailure(msg, !(isExpectedCooldown || timedOut));
@@ -688,14 +801,54 @@ export class StreamingSpeechQueue {
     });
   }
 
-  private async playLocalSpeech(_seq: number, _text: string): Promise<void> {
-    // Permanently disabled under single-voice lock so browser voices never substitute for MONDAY.
-    if (!this.unavailableNotifiedTurn) {
-      this.unavailableNotifiedTurn = true;
-      this.cb.onTtsFailure(
-        'Voice synthesis is temporarily unavailable. Single-voice lock active — no substitute voice used.',
-        true
-      );
+  private async playLocalSpeech(seq: number, text: string): Promise<void> {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      if (!this.unavailableNotifiedTurn) {
+        this.unavailableNotifiedTurn = true;
+        this.cb.onTtsFailure('Free browser voice synthesis is unavailable in this environment.', false);
+      }
+      return;
     }
+    if (seq !== this.turnSeq || this.cb.isMutedOrStopped()) return;
+
+    const vs = this.cb.getVoiceSettings();
+    const picked = pickLockedFemaleLocalVoice(vs.languagePreference, vs.lockedLocalVoiceURI);
+    if (!picked) {
+      if (!this.unavailableNotifiedTurn) {
+        this.unavailableNotifiedTurn = true;
+        this.cb.onTtsFailure(
+          'No compatible female voice found in this browser (male voices are permanently blocked). Use Edge or Chrome for free Neural female voices (e.g. Microsoft Sonia Online).',
+          false
+        );
+      }
+      return;
+    }
+
+    const utter = new SpeechSynthesisUtterance(text);
+    // Subtle unhurried warmth matching the video cadence without robotic distortion
+    utter.rate = Math.max(0.82, Math.min(1.22, vs.speed || 0.96));
+    utter.volume = Math.max(0, Math.min(1, vs.volume));
+    utter.pitch = 0.97;
+    utter.lang = vs.languagePreference === 'bn-BD' ? 'bn-BD' : picked.lang || 'en-GB';
+    utter.voice = picked;
+
+    this.localUtteranceActive = true;
+    this.notifySpeakingStart(`free-neural:${picked.name}`, vs.voiceEngineMode !== 'free-neural');
+
+    await new Promise<void>((resolve) => {
+      utter.onend = () => {
+        this.localUtteranceActive = false;
+        resolve();
+      };
+      utter.onerror = (e) => {
+        this.localUtteranceActive = false;
+        if (e.error !== 'interrupted' && e.error !== 'canceled' && !this.unavailableNotifiedTurn) {
+          this.unavailableNotifiedTurn = true;
+          this.cb.onTtsFailure(`Free voice playback error: ${e.error}`, false);
+        }
+        resolve();
+      };
+      window.speechSynthesis.speak(utter);
+    });
   }
 }

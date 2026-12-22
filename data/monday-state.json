@@ -10,12 +10,15 @@
       "volume": 0.92,
       "languagePreference": "auto",
       "gender": "female",
-      "wakeWordEnabled": false,
+      "wakeWordEnabled": true,
       "allowInterrupt": true,
-      "listeningMode": "push-to-talk",
+      "listeningMode": "wake-word",
       "preferredMicId": "",
       "preferredSpeakerId": "",
       "localTtsFallback": true,
+      "voiceEngineMode": "auto",
+      "lockedLocalVoiceURI": "",
+      "chimesEnabled": true,
       "endpointSilenceMs": 900,
       "ttsFirstChunkTimeoutMs": 3000
     }
@@ -1479,6 +1482,17 @@
       "createdAt": "2026-12-22T09:21:53.925Z",
       "expiresAt": "2026-12-22T21:21:53.925Z",
       "lastSeen": "2026-12-22T09:21:53.961Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_cb71dfe6cfe9",
+      "tokenHash": "f296f8b8989fc8ca470941756a300640487bb0ba416383b596432ef4e1aa1d40",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T11:26:39.185Z",
+      "expiresAt": "2026-12-22T23:26:39.185Z",
+      "lastSeen": "2026-12-22T11:26:39.185Z",
       "revoked": false
     }
   ],

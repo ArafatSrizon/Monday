@@ -57,9 +57,9 @@ export const MONDAY_VOICE_IDENTITY = {
   permanentGender: 'female' as const,
   baseGeminiVoice: 'Kore' as const,
   lockedModelId: 'gemini-3.8-flash-lite-tts' as const,
-  label: 'MONDAY Original Feminine Voice (gemini-3.8-flash-lite-tts · Kore)',
+  label: 'MONDAY Feminine Voice (Kore + Free Neural Female)',
   baselineStyle:
-    'Warm, soft, calming, soothing, elegant and confident feminine voice with subtle natural warmth, smooth sentence endings, realistic gentle pacing and breaths, never robotic, never rushed, never overly cheerful or theatrical.',
+    'Soft, gentle, warm, velvety, intimate feminine voice—subtly sensual and alluring yet effortlessly composed, calm, and poised. Close-mic natural pacing with realistic soft breaths, unhurried rhythm, silky tapered sentence endings, and a hint of dry playful sarcasm when teasing—never robotic, never loud, never theatrical.',
 };
 
 export const MONDAY_VOICE_PROFILES: Record<'female', { voice: 'Kore'; label: string; baselineStyle: string }> = {
@@ -71,15 +71,16 @@ export const MONDAY_VOICE_PROFILES: Record<'female', { voice: 'Kore'; label: str
 };
 
 const EMOTION_DIRECTIONS: Record<EmotionContext, string> = {
-  normal: 'Warm, relaxed, composed conversational presence.',
-  technical: 'Clear, confident, articulate, unhurried explanatory tone with steady pacing.',
-  question: 'Natural gentle curiosity with smooth upward intonation at the end of the question.',
-  instruction: 'Direct, calm, reassuring and clearly structured delivery.',
-  amused: 'Light, understated natural amusement with a soft smile in the voice—never exaggerated.',
-  concerned: 'Gentle, attentive, quiet empathy without melodrama.',
-  serious: 'Calm, grounded, measured and controlled delivery.',
-  encouraging: 'Sincere, warm, quietly confident reassurance.',
-  urgent: 'Clear, firm, steady seriousness—composed and easy to follow.',
+  normal: 'Warm, velvety, unhurried intimate conversational presence.',
+  technical: 'Clear, poised, silky explanatory tone with steady calm pacing.',
+  question: 'Soft, knowing curiosity with a smooth gentle upward curve at the end.',
+  instruction: 'Calm, confident, reassuring, effortlessly structured delivery.',
+  amused: 'Light, understated amusement with a faint knowing smile in the voice.',
+  sarcastic: 'Dry, playful, deadpan-soft sarcasm with a subtle amused sigh—gentle, teasing, and sexy without ever sounding harsh.',
+  concerned: 'Soft, attentive, quietly empathetic warmth without melodrama.',
+  serious: 'Low, calm, grounded, quietly commanding delivery with measured pauses.',
+  encouraging: 'Sincere, soothing, intimate reassurance with quiet confidence.',
+  urgent: 'Focused, firm, silky composure—steady and easy to follow.',
 };
 
 const BENGALI_CHAR_RE = /[\u0980-\u09FF]/g;
@@ -173,6 +174,9 @@ export function inferEmotionContext(text: string): EmotionContext {
     )
   ) {
     return 'encouraging';
+  }
+  if (/\b(performance|fine,?\s*boss|built to be looked at|at this hour|11 at night|really\?|obviously|sure,?\s*boss|again\?|don't let me stop you|how original|you've just had me)\b/i.test(lower)) {
+    return 'sarcastic';
   }
   if (/\b(ha|haha|suppose|slightly dramatic|ironically|fair point|clever|bold move|not bad)\b/.test(lower)) {
     return 'amused';

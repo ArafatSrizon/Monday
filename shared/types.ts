@@ -198,10 +198,13 @@ export type EmotionContext =
   | 'question'
   | 'instruction'
   | 'amused'
+  | 'sarcastic'
   | 'concerned'
   | 'serious'
   | 'encouraging'
   | 'urgent';
+
+export type VoiceEngineMode = 'auto' | 'free-neural' | 'cloud-only';
 
 export interface VoiceSettings {
   speed: number; // 0.75 to 1.35
@@ -214,8 +217,42 @@ export interface VoiceSettings {
   preferredMicId: string;
   preferredSpeakerId: string;
   localTtsFallback?: boolean;
+  voiceEngineMode?: VoiceEngineMode;
+  lockedLocalVoiceURI?: string;
+  chimesEnabled?: boolean;
   endpointSilenceMs?: number; // 500 to 2200ms VAD silence endpoint
-  ttsFirstChunkTimeoutMs?: number; // 1000 to 8000ms cloud TTS first-chunk timeout before local fallback
+  ttsFirstChunkTimeoutMs?: number; // 1000 to 8000ms cloud TTS first-chunk timeout
+}
+
+export interface FreeSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+  source: string;
+}
+
+export interface FreeSearchResponse {
+  query: string;
+  summary: string;
+  results: FreeSearchResult[];
+  provider: string;
+}
+
+export interface YouTubeVideoItem {
+  videoId: string;
+  title: string;
+  channel: string;
+  duration: string;
+  thumbnail: string;
+  url: string;
+  embedUrl: string;
+}
+
+export interface YouTubeSearchResponse {
+  query: string;
+  videos: YouTubeVideoItem[];
+  searchUrl: string;
+  scraped: boolean;
 }
 
 export type CircuitState = 'closed' | 'open' | 'half-open';
@@ -368,3 +405,48 @@ export interface WsEvent {
     | 'files:updated';
   payload: unknown;
 }
+
+export type SocialProviderId = 'discord' | 'reddit';
+
+export interface SocialConnectionStatus {
+  provider: SocialProviderId;
+  configured: boolean;
+  connected: boolean;
+  username?: string;
+  displayName?: string;
+}
+
+export interface SocialStatusResponse {
+  callbackUrl: string;
+  providers: SocialConnectionStatus[];
+}
+
+export type SocialPlatformId =
+  | 'x'
+  | 'instagram'
+  | 'facebook'
+  | 'linkedin'
+  | 'reddit'
+  | 'discord'
+  | 'whatsapp'
+  | 'telegram'
+  | 'tiktok'
+  | 'youtube';
+
+export interface GmailVoiceCommand {
+  id: number;
+  kind: 'inbox' | 'unread' | 'starred' | 'sent' | 'drafts' | 'search' | 'read-index' | 'compose' | 'reply' | 'star-index' | 'trash-index';
+  query?: string;
+  index?: number;
+  to?: string;
+  subject?: string;
+  body?: string;
+}
+
+export interface SocialVoiceCommand {
+  id: number;
+  kind: 'open' | 'focus-platform' | 'draft';
+  platform?: SocialPlatformId;
+  text?: string;
+}
+

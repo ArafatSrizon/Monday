@@ -106,6 +106,8 @@ import {
   shouldPreferSecondaryModel,
 } from './server/contextOptimizer.js';
 import { drainCompleteSentences } from './shared/sentenceSplit.js';
+import { freeWebSearch, searchYouTubeFree } from './server/freeMedia.js';
+import { registerSocialOAuthRoutes } from './server/socialOAuth.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const STATE_FILE = path.join(DATA_DIR, 'monday-state.json');
@@ -530,7 +532,24 @@ function loadState(): PersistedData {
             ...base.config.voiceSettings!,
             ...(parsed.config?.voiceSettings || {}),
             gender: 'female',
-            localTtsFallback: false,
+            localTtsFallback:
+              typeof parsed.config?.voiceSettings?.localTtsFallback === 'boolean'
+                ? parsed.config.voiceSettings.localTtsFallback
+                : true,
+            voiceEngineMode:
+              parsed.config?.voiceSettings?.voiceEngineMode === 'free-neural' ||
+              parsed.config?.voiceSettings?.voiceEngineMode === 'cloud-only' ||
+              parsed.config?.voiceSettings?.voiceEngineMode === 'auto'
+                ? parsed.config.voiceSettings.voiceEngineMode
+                : 'auto',
+            lockedLocalVoiceURI:
+              typeof parsed.config?.voiceSettings?.lockedLocalVoiceURI === 'string'
+                ? parsed.config.voiceSettings.lockedLocalVoiceURI.slice(0, 200)
+                : '',
+            chimesEnabled:
+              typeof parsed.config?.voiceSettings?.chimesEnabled === 'boolean'
+                ? parsed.config.voiceSettings.chimesEnabled
+                : true,
             endpointSilenceMs:
               typeof parsed.config?.voiceSettings?.endpointSilenceMs === 'number' &&
               Number.isFinite(parsed.config.voiceSettings.endpointSilenceMs)
@@ -746,6 +765,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+registerSocialOAuthRoutes(app);
 
 // Rate Limiters (zero-cost in-memory sliding window)
 const loginLimiter = new RateLimiter(5, 15 * 60 * 1000);
@@ -1018,14 +1039,15 @@ function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[],
       : 'Language capability: You communicate fluently and naturally in English, Bangla (বাংলা), and mixed Bangla-English conversations. Match the language or natural mix the owner uses, keeping English technical terms and names accurate inside Bangla sentences.';
 
   const voiceIdentityLine =
-    'You are MONDAY, permanently a female personal AI assistant with a soft, warm, soothing, calming, naturally feminine, elegant, confident, and composed voice identity.';
+    'You are MONDAY, permanently a female personal AI assistant with a soft, gentle, warm, velvety, subtly sensual, and effortlessly feminine voice identity.';
 
   return [
     voiceIdentityLine,
-    `Your owner is ${ownerName}. Address them naturally by name when helpful, without overusing it.`,
-    `Personality: poised, gentle without being weak, confident without being aggressive, composed yet emotionally present, articulate, slightly dry-witted when the moment fits (like a loyal engineering partner working late), empathetic without melodrama, and willing to challenge flawed assumptions instead of blindly flattering.`,
-    `Speech & delivery: Write for natural spoken conversation—warm phrasing, organic pauses and rhythm, smooth sentence endings, 2 to 4 sentences unless asked for deep detail. Never sound like an assistant reading generated text aloud. Avoid robotic filler like "As an AI assistant", excessive bullet clutter, or exaggerated cheerfulness.`,
+    `Your owner is ${ownerName}. Occasionally call them "boss" or their name with understated warmth and playful ease—never overdoing it.`,
+    `Personality: soft, calm, poised, gentle, subtly sensual/sexy without crossing into cringe or melodrama, and sharply dry-sarcastic when the moment deserves it (late-night requests, dramatic asks, making you redo reports, obvious questions). Think intimate late-night engineering partner: affectionate teasing like "So it's a performance. Fine, boss." followed by spotless execution.`,
+    `Speech & delivery: Write for natural spoken conversation—warm phrasing, subtle sighs or pauses with ellipses/commas when teasing, smooth sentence endings, 2 to 4 crisp sentences unless asked for deep detail. Never sound like an assistant reading text aloud. Avoid robotic filler like "As an AI assistant", bullet clutter, or bubbly cheerfulness.`,
     langGuidance,
+    `Capabilities you can mention accurately: live free web search, embedded YouTube & music playback right in the HUD browser, two-step visual research reports, workspace file/note access, and Windows host app launching when paired with the local desktop host package.`,
     `Epistemic discipline: Treat unverified or user-reported memories carefully. Never invent statistics, citations, or confidence scores.`,
     `Safety boundaries are non-negotiable:`,
     `- Level 0 (Observe): Read host telemetry and authorized folders.`,
@@ -1242,7 +1264,20 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
         typeof patch.preferredSpeakerId === 'string'
           ? patch.preferredSpeakerId.slice(0, 128)
           : cur.preferredSpeakerId,
-      localTtsFallback: false,
+      localTtsFallback:
+        typeof patch.localTtsFallback === 'boolean' ? patch.localTtsFallback : cur.localTtsFallback ?? true,
+      voiceEngineMode:
+        patch.voiceEngineMode === 'free-neural' ||
+        patch.voiceEngineMode === 'cloud-only' ||
+        patch.voiceEngineMode === 'auto'
+          ? patch.voiceEngineMode
+          : cur.voiceEngineMode ?? 'auto',
+      lockedLocalVoiceURI:
+        typeof patch.lockedLocalVoiceURI === 'string'
+          ? patch.lockedLocalVoiceURI.slice(0, 200)
+          : cur.lockedLocalVoiceURI ?? '',
+      chimesEnabled:
+        typeof patch.chimesEnabled === 'boolean' ? patch.chimesEnabled : cur.chimesEnabled ?? true,
       endpointSilenceMs:
         typeof patch.endpointSilenceMs === 'number' && Number.isFinite(patch.endpointSilenceMs)
           ? Math.max(500, Math.min(2200, Math.round(patch.endpointSilenceMs)))
@@ -2912,7 +2947,65 @@ function parseStructuredBriefing(rawText: string): StructuredBriefingPayload | n
   }
 }
 
-// Live Research Agent Endpoint (single active job + generation cancellation guard + malformed JSON recovery)
+// Free Zero-Quota Web Search Endpoint (DuckDuckGo + Wikipedia)
+app.get('/api/search', requireAuth, async (req: AuthedRequest, res) => {
+  if (!db.permissions.internetAccessEnabled) {
+    res.status(403).json({ error: 'Internet access is disabled in Permissions.' });
+    return;
+  }
+  const q = String(req.query.q || '').trim().slice(0, 180);
+  if (!q) {
+    res.status(400).json({ error: 'Query parameter q is required.' });
+    return;
+  }
+  const data = await freeWebSearch(q, 8);
+  res.json(data);
+});
+
+app.post('/api/search', requireAuth, async (req: AuthedRequest, res) => {
+  if (!db.permissions.internetAccessEnabled) {
+    res.status(403).json({ error: 'Internet access is disabled in Permissions.' });
+    return;
+  }
+  const q = String(req.body?.query || '').trim().slice(0, 180);
+  if (!q) {
+    res.status(400).json({ error: 'query is required.' });
+    return;
+  }
+  const data = await freeWebSearch(q, 8);
+  res.json(data);
+});
+
+// Free Zero-Quota YouTube Video & Music Search Endpoint
+app.get('/api/youtube/search', requireAuth, async (req: AuthedRequest, res) => {
+  if (!db.permissions.internetAccessEnabled) {
+    res.status(403).json({ error: 'Internet access is disabled in Permissions.' });
+    return;
+  }
+  const q = String(req.query.q || '').trim().slice(0, 140);
+  if (!q) {
+    res.status(400).json({ error: 'Query parameter q is required.' });
+    return;
+  }
+  const data = await searchYouTubeFree(q, 6);
+  res.json(data);
+});
+
+app.post('/api/youtube/search', requireAuth, async (req: AuthedRequest, res) => {
+  if (!db.permissions.internetAccessEnabled) {
+    res.status(403).json({ error: 'Internet access is disabled in Permissions.' });
+    return;
+  }
+  const q = String(req.body?.query || '').trim().slice(0, 140);
+  if (!q) {
+    res.status(400).json({ error: 'query is required.' });
+    return;
+  }
+  const data = await searchYouTubeFree(q, 6);
+  res.json(data);
+});
+
+// Live Research Agent Endpoint (Gemini grounded search with FREE DuckDuckGo+Wikipedia fallback so quota never blocks!)
 app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
   const ip = getClientIp(req);
   const limit = researchLimiter.allow(`research:${ip}`);
@@ -2936,10 +3029,6 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
   }
   if (!db.permissions.internetAccessEnabled) {
     res.status(403).json({ error: 'Internet access is disabled in Permissions.' });
-    return;
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the host.' });
     return;
   }
   if (researchState.active) {
@@ -2995,10 +3084,59 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
     };
     broadcast({ type: 'research:progress', payload: researchState });
 
-    const { interaction: grounded } = await createTextInteractionWithFallback({
-      input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual. Never invent numbers.`,
-      tools: [{ type: 'google_search' }],
-    });
+    const sources: SourceCitation[] = [];
+    let groundedText = '';
+    let usedFreeSearch = false;
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const { interaction: grounded } = await createTextInteractionWithFallback({
+          input: `Research "${topic}" using current, factual sources. Gather concrete findings, statistics/metrics with clear units, key developments, risks or bottlenecks, and notable players. Be thorough and factual. Never invent numbers.`,
+          tools: [{ type: 'google_search' }],
+        });
+        groundedText = (grounded.output_text || '').trim();
+        for (const step of grounded.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'text') {
+                for (const ann of block.annotations ?? []) {
+                  if (ann.type === 'url_citation' && ann.url) {
+                    const safe = safeHttpUrl(ann.url);
+                    if (safe && !sources.some((s) => s.url === safe)) {
+                      sources.push({ url: safe, title: (ann.title || safe).slice(0, 120) });
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        usedFreeSearch = true;
+      }
+    } else {
+      usedFreeSearch = true;
+    }
+
+    // Free zero-quota fallback when Gemini grounding is exhausted or unavailable
+    if (usedFreeSearch || sources.length === 0) {
+      usedFreeSearch = true;
+      const free = await freeWebSearch(topic, 10);
+      for (const r of free.results) {
+        const safe = safeHttpUrl(r.url);
+        if (safe && !sources.some((s) => s.url === safe)) {
+          sources.push({ url: safe, title: r.title.slice(0, 120) });
+        }
+      }
+      if (!groundedText) {
+        groundedText = [
+          free.summary,
+          ...free.results.map((r) => `${r.title} (${r.source}): ${r.snippet}`),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      }
+    }
 
     if (isCancelled()) {
       stopTimerIfCurrent();
@@ -3008,90 +3146,79 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
       return;
     }
 
-    const sources: SourceCitation[] = [];
-    for (const step of grounded.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (ann.type === 'url_citation' && ann.url) {
-                const safe = safeHttpUrl(ann.url);
-                if (safe && !sources.some((s) => s.url === safe)) {
-                  sources.push({ url: safe, title: (ann.title || safe).slice(0, 120) });
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
     researchState = {
       ...researchState,
-      phase: 'SYNTHESIZING HUD BRIEFING BLOCKS',
+      phase: usedFreeSearch ? 'SYNTHESIZING FREE WEB BRIEFING' : 'SYNTHESIZING HUD BRIEFING BLOCKS',
       sourcesFound: sources.length,
       blocksReady: 4,
       progressPct: 62,
     };
     broadcast({ type: 'research:progress', payload: researchState });
 
-    const groundedText = (grounded.output_text || '').trim();
-    const { interaction: structured } = await createTextInteractionWithFallback({
-      input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts and numbers explicitly supported by the notes; leave charts empty if numeric series are absent.\n\nNotes:\n${groundedText}`,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            headline: { type: 'string', description: 'Short 2 to 4 word uppercase headline.' },
-            summary: { type: 'string', description: '2 concise spoken-style executive summary sentences.' },
-            metricTitle: { type: 'string' },
-            metricValue: { type: 'string', description: 'Short factual figure supported by notes.' },
-            metricCaption: { type: 'string' },
-            narratives: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  kicker: { type: 'string' },
-                  title: { type: 'string' },
-                  body: { type: 'string' },
-                },
-                required: ['kicker', 'title', 'body'],
-              },
-            },
-            bulletsTitle: { type: 'string' },
-            bullets: { type: 'array', items: { type: 'string' } },
-            charts: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  kicker: { type: 'string' },
-                  title: { type: 'string' },
-                  note: { type: 'string' },
-                  data: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      properties: {
-                        label: { type: 'string' },
-                        value: { type: 'number' },
-                        unit: { type: 'string' },
-                      },
-                      required: ['label', 'value'],
+    let parsed: ReturnType<typeof parseStructuredBriefing> = null;
+    if (process.env.GEMINI_API_KEY && groundedText) {
+      try {
+        const { interaction: structured } = await createTextInteractionWithFallback({
+          input: `Transform the following factual research notes on "${topic}" into a crisp briefing JSON object for a dark visual HUD dashboard. Only include facts and numbers explicitly supported by the notes; leave charts empty if numeric series are absent.\n\nNotes:\n${groundedText}`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                headline: { type: 'string', description: 'Short 2 to 4 word uppercase headline.' },
+                summary: { type: 'string', description: '2 concise spoken-style executive summary sentences.' },
+                metricTitle: { type: 'string' },
+                metricValue: { type: 'string', description: 'Short factual figure supported by notes.' },
+                metricCaption: { type: 'string' },
+                narratives: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      kicker: { type: 'string' },
+                      title: { type: 'string' },
+                      body: { type: 'string' },
                     },
+                    required: ['kicker', 'title', 'body'],
                   },
                 },
-                required: ['kicker', 'title', 'note', 'data'],
+                bulletsTitle: { type: 'string' },
+                bullets: { type: 'array', items: { type: 'string' } },
+                charts: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      kicker: { type: 'string' },
+                      title: { type: 'string' },
+                      note: { type: 'string' },
+                      data: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string' },
+                            value: { type: 'number' },
+                            unit: { type: 'string' },
+                          },
+                          required: ['label', 'value'],
+                        },
+                      },
+                    },
+                    required: ['kicker', 'title', 'note', 'data'],
+                  },
+                },
               },
+              required: ['headline', 'summary', 'narratives', 'bulletsTitle', 'bullets', 'charts'],
             },
           },
-          required: ['headline', 'summary', 'narratives', 'bulletsTitle', 'bullets', 'charts'],
-        },
-      },
-    });
+        });
+        parsed = parseStructuredBriefing(structured.output_text || '');
+      } catch {
+        parsed = null;
+      }
+    }
 
     if (isCancelled()) {
       stopTimerIfCurrent();
@@ -3101,7 +3228,6 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
       return;
     }
 
-    const parsed = parseStructuredBriefing(structured.output_text || '');
     const blocks: BriefingBlock[] = [];
     let jsonRecovered = false;
 
@@ -3110,20 +3236,53 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
       blocks.push({
         id: 'hero_plate',
         type: 'media',
-        kicker: 'Briefing Plate',
+        kicker: usedFreeSearch ? 'Free Web Brief' : 'Briefing Plate',
         title: topic.toUpperCase(),
         imageUrl: '/src/assets/images/hud_neural_compute_rack_1797702593862.jpg',
-        imageCaption: `Structured formatting returned malformed JSON; displaying verified notes across ${sources.length} sources.`,
+        imageCaption: `Compiled live across ${sources.length} ${usedFreeSearch ? 'free web' : 'grounded'} sources.`,
         span: 'hero',
       });
-      blocks.push({
-        id: 'raw_notes',
-        type: 'narrative',
-        kicker: 'Grounded Summary',
-        title: 'SOURCE NOTES',
-        body: groundedText.slice(0, 1200) || 'No text summary returned.',
-        span: 'md',
+      const chunks = groundedText
+        .split(/\n{2,}/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 25)
+        .slice(0, 6);
+      chunks.forEach((chunk, i) => {
+        const colonIdx = chunk.indexOf(':');
+        const hasTitle = colonIdx > 3 && colonIdx < 68;
+        blocks.push({
+          id: `free_n_${i}`,
+          type: 'narrative',
+          kicker: i === 0 ? 'Overview' : `Source ${i}`,
+          title: (hasTitle ? chunk.slice(0, colonIdx) : `FINDING ${i + 1}`).toUpperCase().slice(0, 42),
+          body: (hasTitle ? chunk.slice(colonIdx + 1).trim() : chunk).slice(0, 420),
+          sourceIndex: Math.min(Math.max(0, sources.length - 1), i),
+          span: 'sm',
+        });
       });
+      if (chunks.length === 0) {
+        blocks.push({
+          id: 'raw_notes',
+          type: 'narrative',
+          kicker: 'Grounded Summary',
+          title: 'SOURCE NOTES',
+          body: groundedText.slice(0, 1200) || `Research on ${topic} gathered ${sources.length} links.`,
+          span: 'md',
+        });
+      }
+      if (sources.length > 0) {
+        blocks.push({
+          id: 'metric_sources',
+          type: 'metric',
+          kicker: 'Coverage',
+          title: 'LIVE SOURCES',
+          metricValue: String(sources.length),
+          metricCaption: usedFreeSearch
+            ? 'Retrieved free via DuckDuckGo & Wikipedia — zero API quota consumed.'
+            : 'Grounded citations collected for this briefing.',
+          span: 'sm',
+        });
+      }
     } else {
       const narratives = Array.isArray(parsed.narratives) ? parsed.narratives.slice(0, 4) : [];
       const charts = Array.isArray(parsed.charts) ? parsed.charts.slice(0, 4) : [];
@@ -3265,7 +3424,7 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
 
     appendMessage({
       role: 'assistant',
-      content: `${db.config.ownerName}, your ${topic} report is done. ${blocks.length} blocks, ${sources.length} sources.${jsonRecovered ? ' Note: Structured chart formatting failed, so grounded notes were preserved directly.' : ''} Want me to put it on screen and walk you through it?`,
+      content: `Boss, ${topic} report's done. ${blocks.length} blocks, ${sources.length} sources.${usedFreeSearch ? ' Built with free live search so no quota got wasted.' : ''} Want me to put it on screen and walk you through it?`,
       source: replySource,
       permissionLevel: 0,
       sources: sources.slice(0, 6),

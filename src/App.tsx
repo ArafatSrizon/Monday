@@ -9,6 +9,7 @@ import type {
   BriefingReport,
   ChatMessage,
   EpistemicStatus,
+  FreeSearchResponse,
   MemoryItem,
   MondayAppState,
   MondayConfig,
@@ -22,16 +23,22 @@ import type {
   VoiceSettings,
   WorkspaceFileInfo,
   WsEvent,
+  YouTubeSearchResponse,
+  YouTubeVideoItem,
+  GmailVoiceCommand,
+  SocialVoiceCommand,
 } from '../shared/types';
 import { MondayCore, type CoreMode, type CoreStatus } from './components/MondayCore';
 import { AudioMeterBar } from './components/AudioMeterBar';
 import { ResearchAgentCard } from './components/ResearchAgentCard';
 import { BriefingReportHUD } from './components/BriefingReportHUD';
+import { MediaHudDock } from './components/MediaHudDock';
 import { DesktopPanels, type DrawerTab } from './components/DesktopPanels';
 import { MobileCompanion } from './components/MobileCompanion';
 import { EmergencyStopBanner } from './components/EmergencyStopBanner';
 import { AuthGate } from './components/AuthGate';
 import { GmailPanel } from './components/GmailPanel';
+import { SocialHubPanel } from './components/SocialHubPanel';
 import {
   clearGmailAccessToken,
   gmailGoogleSignIn,
@@ -48,18 +55,23 @@ import {
 import { createLocalWakeWordController } from './lib/localWakeWord';
 import { StreamingSpeechQueue } from './lib/voiceQueue';
 import { drainCompleteSentences } from '../shared/sentenceSplit';
+import { playAckChime, playPresentChime, playResearchDoneChime } from './lib/hudChimes';
+import { routeLocalCommand } from './lib/commandRouter';
 
 const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
-  speed: 1.0,
+  speed: 0.96,
   volume: 0.92,
   languagePreference: 'auto',
   gender: 'female',
-  wakeWordEnabled: false,
+  wakeWordEnabled: true,
   allowInterrupt: true,
-  listeningMode: 'push-to-talk',
+  listeningMode: 'wake-word',
   preferredMicId: '',
   preferredSpeakerId: '',
-  localTtsFallback: false,
+  localTtsFallback: true,
+  voiceEngineMode: 'auto',
+  lockedLocalVoiceURI: '',
+  chimesEnabled: true,
   endpointSilenceMs: 900,
   ttsFirstChunkTimeoutMs: 3000,
 };
@@ -166,6 +178,18 @@ export default function App() {
   const [authGateNotice, setAuthGateNotice] = useState<string | null>(null);
   const [coreFlashStatus, setCoreFlashStatus] = useState<'interrupted' | 'error' | null>(null);
   const [wakeWordStatus, setWakeWordStatus] = useState<'off' | 'active' | 'paused' | 'unavailable' | 'denied'>('off');
+  const [youtubeState, setYoutubeState] = useState<{
+    query: string;
+    videos: YouTubeVideoItem[];
+    activeIndex: number;
+    searchUrl: string;
+  } | null>(null);
+  const [searchState, setSearchState] = useState<FreeSearchResponse | null>(null);
+  const [pendingReportId, setPendingReportId] = useState<string | null>(null);
+  const [socialOpen, setSocialOpen] = useState(false);
+  const [gmailVoiceCmd, setGmailVoiceCmd] = useState<GmailVoiceCommand | null>(null);
+  const [socialVoiceCmd, setSocialVoiceCmd] = useState<SocialVoiceCommand | null>(null);
+  const voiceCmdSeqRef = useRef(0);
 
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1054,11 +1078,29 @@ export default function App() {
     [apiFetch, mobileMode, reportClientTiming, showError, stopSpeech, unlockAudio]
   );
 
+  const maybeChime = useCallback((kind: 'ack' | 'done' | 'present') => {
+    if (voiceSettingsRef.current.chimesEnabled === false || mutedRef.current) return;
+    const ctx = audioCtxRef.current;
+    const vol = voiceSettingsRef.current.volume;
+    if (kind === 'ack') playAckChime(ctx, vol);
+    else if (kind === 'done') playResearchDoneChime(ctx, vol);
+    else playPresentChime(ctx, vol);
+  }, []);
+
   const startResearch = useCallback(
     async (topic: string) => {
       setCoreEngaged(false);
-      setCaption(`Starting grounded research on ${topic}...`);
+      maybeChime('ack');
+      const hour = new Date().getHours();
+      const quip =
+        hour >= 21 || hour < 5
+          ? `Fine, boss... keeping me up this late for a ${topic} report. Built to be looked at. On it.`
+          : `So it's a performance. Fine, boss. One ${topic} report, built to be looked at. On it, boss.`;
+      setCaption(quip);
       setCaptionSpeaker('monday');
+      if (!mutedRef.current) {
+        void speakText(quip);
+      }
       try {
         const res = await apiFetch('/api/research', {
           method: 'POST',
@@ -1069,16 +1111,334 @@ export default function App() {
           showError(data.error || 'Research request failed.');
           return;
         }
-        if (data.report && !mutedRef.current) {
-          void speakText(
-            `${state.config.ownerName}, your ${data.report.topic} report is done. ${data.report.blocks.length} blocks, ${data.report.sources.length} sources. Want me to put it on screen and walk you through it?`
-          );
+        if (data.report) {
+          setPendingReportId(data.report.id);
+          maybeChime('done');
+          const doneLine = `Boss, ${data.report.topic} report's done. ${data.report.blocks.length} blocks, ${data.report.sources.length} sources. Want me to put it on screen and walk you through it?`;
+          setCaption(doneLine);
+          setCaptionSpeaker('monday');
+          if (!mutedRef.current) {
+            void speakText(doneLine);
+          }
         }
       } catch (err) {
         showError(err instanceof Error ? err.message : 'Research connection error.');
       }
     },
-    [apiFetch, showError, speakText, state.config.ownerName]
+    [apiFetch, maybeChime, showError, speakText]
+  );
+
+  const presentPendingOrLatestReport = useCallback(async () => {
+    const targetId = pendingReportId || state.reports[0]?.id;
+    if (!targetId) {
+      const msg = "There's no report staged yet, boss. Tell me what to research first.";
+      setCaption(msg);
+      setCaptionSpeaker('monday');
+      if (!mutedRef.current) void speakText(msg);
+      return;
+    }
+    const target = state.reports.find((r) => r.id === targetId) || state.reports[0];
+    setPendingReportId(null);
+    maybeChime('present');
+    setState((prev) => ({ ...prev, activeReportId: targetId }));
+    void apiFetch('/api/report/active', {
+      method: 'POST',
+      body: JSON.stringify({ reportId: targetId }),
+    });
+    const line = target
+      ? `Right. Wake the screen, then the report goes up. Screen's awake. Report's up — ${target.blocks.length} blocks on the HUD, and ${target.sources.length} sources behind it.`
+      : `Right. Screen's awake. Report's up.`;
+    setCaption(line);
+    setCaptionSpeaker('monday');
+    if (!mutedRef.current) {
+      void speakText(line);
+    }
+  }, [apiFetch, maybeChime, pendingReportId, speakText, state.reports]);
+
+  const runYouTubeSearch = useCallback(
+    async (query: string) => {
+      maybeChime('ack');
+      setCaption(`Pulling up ${query} on YouTube...`);
+      setCaptionSpeaker('monday');
+      try {
+        const res = await apiFetch('/api/youtube/search', {
+          method: 'POST',
+          body: JSON.stringify({ query }),
+        });
+        const data = (await res.json()) as YouTubeSearchResponse & { error?: string };
+        if (!res.ok) {
+          showError(data.error || 'Could not search YouTube.');
+          return;
+        }
+        setYoutubeState({
+          query: data.query || query,
+          videos: data.videos || [],
+          activeIndex: 0,
+          searchUrl: data.searchUrl || `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+        });
+        maybeChime('present');
+        const reply =
+          data.videos && data.videos.length > 0
+            ? `Putting on ${data.videos[0].title}. Try to focus, boss.`
+            : `YouTube blocked direct embedding, so I staged a browser link for ${query}.`;
+        setCaption(reply);
+        setCaptionSpeaker('monday');
+        if (!mutedRef.current) void speakText(reply);
+      } catch (err) {
+        showError(err instanceof Error ? err.message : 'YouTube search failed.');
+      }
+    },
+    [apiFetch, maybeChime, showError, speakText]
+  );
+
+  const runFreeWebSearch = useCallback(
+    async (query: string) => {
+      maybeChime('ack');
+      setCaption(`Searching the web for ${query}...`);
+      setCaptionSpeaker('monday');
+      try {
+        const res = await apiFetch('/api/search', {
+          method: 'POST',
+          body: JSON.stringify({ query }),
+        });
+        const data = (await res.json()) as FreeSearchResponse & { error?: string };
+        if (!res.ok) {
+          showError(data.error || 'Web search failed.');
+          return;
+        }
+        setSearchState(data);
+        maybeChime('done');
+        const spoken = data.summary
+          ? data.summary.slice(0, 220)
+          : `Found ${data.results.length} results for ${query}. They're on screen.`;
+        setCaption(spoken);
+        setCaptionSpeaker('monday');
+        if (!mutedRef.current) void speakText(spoken);
+      } catch (err) {
+        showError(err instanceof Error ? err.message : 'Web search failed.');
+      }
+    },
+    [apiFetch, maybeChime, showError, speakText]
+  );
+
+  const dispatchUserInput = useCallback(
+    async (rawInput: string, source: 'desktop' | 'android' | 'voice-desktop' | 'voice-android' = 'desktop') => {
+      const intent = routeLocalCommand(rawInput, Boolean(pendingReportId));
+      const desktopBridge = (
+        window as unknown as {
+          mondayDesktop?: {
+            isDesktopHost?: boolean;
+            openExternalUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+            openAllowedApp?: (app: string) => Promise<{ ok: boolean; error?: string }>;
+          };
+        }
+      ).mondayDesktop;
+
+      switch (intent.kind) {
+        case 'present-report':
+          await presentPendingOrLatestReport();
+          return;
+        case 'close-report':
+          setState((prev) => ({ ...prev, activeReportId: null }));
+          void apiFetch('/api/report/active', { method: 'POST', body: JSON.stringify({ reportId: null }) });
+          maybeChime('ack');
+          return;
+        case 'research':
+          await startResearch(intent.topic);
+          return;
+        case 'youtube-play':
+          await runYouTubeSearch(intent.query);
+          return;
+        case 'media-close':
+          setYoutubeState(null);
+          maybeChime('ack');
+          if (!mutedRef.current) void speakText('Player closed. Quiet again, boss.');
+          return;
+        case 'media-next':
+          setYoutubeState((prev) =>
+            prev && prev.videos.length > 1
+              ? { ...prev, activeIndex: (prev.activeIndex + 1) % prev.videos.length }
+              : prev
+          );
+          return;
+        case 'media-prev':
+          setYoutubeState((prev) =>
+            prev && prev.videos.length > 1
+              ? { ...prev, activeIndex: (prev.activeIndex - 1 + prev.videos.length) % prev.videos.length }
+              : prev
+          );
+          return;
+        case 'web-search':
+          await runFreeWebSearch(intent.query);
+          return;
+        case 'search-close':
+          setSearchState(null);
+          return;
+        case 'gmail-open':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          return;
+        case 'gmail-close':
+          setGmailOpen(false);
+          maybeChime('ack');
+          return;
+        case 'gmail-folder':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: intent.folder });
+          return;
+        case 'gmail-search':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: 'search', query: intent.query });
+          return;
+        case 'gmail-read':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: 'read-index', index: intent.index });
+          return;
+        case 'gmail-compose':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          setGmailVoiceCmd({
+            id: ++voiceCmdSeqRef.current,
+            kind: 'compose',
+            to: intent.to,
+            subject: intent.subject,
+            body: intent.body,
+          });
+          return;
+        case 'gmail-reply':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          maybeChime('ack');
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: 'reply', body: intent.body });
+          return;
+        case 'gmail-star':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: 'star-index', index: intent.index });
+          return;
+        case 'gmail-trash':
+          setActiveTab(null);
+          setSocialOpen(false);
+          setGmailOpen(true);
+          setGmailVoiceCmd({ id: ++voiceCmdSeqRef.current, kind: 'trash-index', index: intent.index });
+          return;
+        case 'social-open':
+          setActiveTab(null);
+          setGmailOpen(false);
+          setSocialOpen(true);
+          maybeChime('ack');
+          setSocialVoiceCmd({
+            id: ++voiceCmdSeqRef.current,
+            kind: intent.platform ? 'focus-platform' : 'open',
+            platform: intent.platform,
+          });
+          if (!mutedRef.current) {
+            void speakText(
+              intent.platform
+                ? `Opening ${intent.platform} in your Social Hub, boss.`
+                : 'Social Hub is up, boss.'
+            );
+          }
+          return;
+        case 'social-close':
+          setSocialOpen(false);
+          maybeChime('ack');
+          return;
+        case 'social-draft':
+          setActiveTab(null);
+          setGmailOpen(false);
+          setSocialOpen(true);
+          maybeChime('ack');
+          setSocialVoiceCmd({
+            id: ++voiceCmdSeqRef.current,
+            kind: 'draft',
+            platform: intent.platform,
+            text: intent.text,
+          });
+          if (!mutedRef.current) {
+            void speakText(`Draft staged for ${intent.platform}, boss. Give it a look before you post.`);
+          }
+          return;
+        case 'open-url':
+          if (desktopBridge?.openExternalUrl) {
+            await desktopBridge.openExternalUrl(intent.url);
+            const msg = `Opening ${intent.label} on your PC, boss.`;
+            setCaption(msg);
+            if (!mutedRef.current) void speakText(msg);
+          } else {
+            setSearchState({
+              query: intent.label,
+              summary: `Click below to launch ${intent.label} in your browser (cloud web sandbox blocks automatic popups).`,
+              results: [{ title: `Open ${intent.label}`, url: intent.url, snippet: intent.url, source: intent.label }],
+              provider: 'Browser Launcher',
+            });
+            const msg = `Staged ${intent.label} on screen for you, boss—one click and you're in.`;
+            setCaption(msg);
+            if (!mutedRef.current) void speakText(msg);
+          }
+          return;
+        case 'open-app':
+          if (desktopBridge?.openAllowedApp) {
+            const res = await desktopBridge.openAllowedApp(intent.app);
+            const msg = res.ok
+              ? `Launching ${intent.app} on your PC now, boss.`
+              : `Couldn't launch ${intent.app}: ${res.error || 'blocked'}.`;
+            setCaption(msg);
+            if (!mutedRef.current) void speakText(msg);
+          } else {
+            const msg = `I can't launch ${intent.app} directly from a cloud browser tab—run the included Windows Desktop Host app to give me safe local app control.`;
+            setCaption(msg);
+            setCaptionSpeaker('monday');
+            if (!mutedRef.current) void speakText(msg);
+          }
+          return;
+        case 'list-files':
+          setActiveTab('history');
+          maybeChime('ack');
+          if (!mutedRef.current) {
+            void speakText(`You've got ${state.workspaceFiles.length} files in your authorized workspace, boss.`);
+          }
+          return;
+        case 'system-status': {
+          const t = state.telemetry;
+          const msg = `CPU at ${t.cpuLoadPct} percent, RAM ${t.memUsedGB} of ${t.memTotalGB} gigabytes, ${state.workspaceFiles.length} workspace files. Holding together nicely.`;
+          setCaption(msg);
+          setCaptionSpeaker('monday');
+          if (!mutedRef.current) void speakText(msg);
+          return;
+        }
+        default:
+          await sendMessage(rawInput, source);
+      }
+    },
+    [
+      apiFetch,
+      maybeChime,
+      pendingReportId,
+      presentPendingOrLatestReport,
+      runFreeWebSearch,
+      runYouTubeSearch,
+      sendMessage,
+      speakText,
+      startResearch,
+      state.telemetry,
+      state.workspaceFiles.length,
+    ]
   );
 
   const toggleMic = useCallback(async () => {
@@ -1259,12 +1619,7 @@ export default function App() {
       submittedTurnRef.current = true;
       latestTranscriptRef.current = '';
 
-      const researchMatch = /^(?:research|build a report on|make a report on|report on)\s+(.+)/i.exec(spoken);
-      if (researchMatch && researchMatch[1].trim().length > 2) {
-        void startResearch(researchMatch[1].trim());
-      } else {
-        void sendMessage(spoken, mobileMode ? 'voice-android' : 'voice-desktop');
-      }
+      void dispatchUserInput(spoken, mobileMode ? 'voice-android' : 'voice-desktop');
     };
 
     try {
@@ -1274,7 +1629,7 @@ export default function App() {
       recognitionRef.current = null;
       cleanupMicStream();
     }
-  }, [cleanupMicStream, isListening, mobileMode, sendMessage, showError, startResearch, state.emergencyStopped, state.permissions.microphoneEnabled, stopMic, stopSpeech, unlockAudio]);
+  }, [cleanupMicStream, dispatchUserInput, isListening, mobileMode, showError, state.emergencyStopped, state.permissions.microphoneEnabled, stopMic, stopSpeech, unlockAudio]);
 
   useEffect(() => {
     toggleMicRef.current = () => {
@@ -1306,9 +1661,17 @@ export default function App() {
         stopFlagRef.current ||
         isListeningRef.current ||
         isSpeakingRef.current,
-      onWake: () => {
-        setCaption('Wake word detected — listening...');
-        setCaptionSpeaker('system');
+      onWake: (_matchedText, inlineCommand) => {
+        unlockAudio();
+        maybeChime('ack');
+        if (inlineCommand) {
+          setCaption(`“${inlineCommand}”`);
+          setCaptionSpeaker('owner');
+          void dispatchUserInput(inlineCommand, mobileMode ? 'voice-android' : 'voice-desktop');
+          return;
+        }
+        setCaption('Right here, boss — listening...');
+        setCaptionSpeaker('monday');
         toggleMicRef.current();
       },
       onStatus: (st) => setWakeWordStatus(st),
@@ -1318,7 +1681,7 @@ export default function App() {
     return () => {
       ctrl.stop();
     };
-  }, [wakeActiveSetting, state.config.voiceSettings?.languagePreference]);
+  }, [dispatchUserInput, maybeChime, mobileMode, unlockAudio, wakeActiveSetting, state.config.voiceSettings?.languagePreference]);
 
   const triggerEmergencyStop = useCallback(async () => {
     stopSpeech();
@@ -1657,7 +2020,7 @@ export default function App() {
     ? 'thinking'
     : 'idle';
 
-  const coreDocked = Boolean(activeReport) || state.research.active;
+  const coreDocked = Boolean(activeReport) || state.research.active || Boolean(youtubeState) || Boolean(searchState);
   const coreMode: CoreMode = coreDocked
     ? 'docked'
     : isListening || isSpeaking || coreEngaged
@@ -1720,7 +2083,7 @@ export default function App() {
           pairedDeviceName={pairedDeviceName}
           onPairWithCode={pairWithCode}
           onLogout={logout}
-          onSendMessage={(txt) => sendMessage(txt, 'android')}
+          onSendMessage={(txt) => dispatchUserInput(txt, 'android')}
           onToggleMic={() => void toggleMic()}
           onStopSpeech={() => stopSpeech(true)}
           onEmergencyStop={() => void triggerEmergencyStop()}
@@ -1767,6 +2130,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setGmailOpen(false);
+              setSocialOpen(false);
               setActiveTab(activeTab === 'history' ? null : 'history');
             }}
             className={`hud-btn ${activeTab === 'history' ? 'hud-btn-active' : ''}`}
@@ -1778,11 +2142,24 @@ export default function App() {
             type="button"
             onClick={() => {
               setActiveTab(null);
+              setSocialOpen(false);
               setGmailOpen((prev) => !prev);
             }}
             className={`hud-btn ${gmailOpen ? 'hud-btn-active' : ''}`}
           >
             {gmailToken ? 'Gmail •' : 'Gmail'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab(null);
+              setGmailOpen(false);
+              setSocialOpen((prev) => !prev);
+            }}
+            className={`hud-btn ${socialOpen ? 'hud-btn-active' : ''}`}
+          >
+            Social
           </button>
 
           <button
@@ -1803,6 +2180,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setGmailOpen(false);
+              setSocialOpen(false);
               setActiveTab(activeTab === 'safety' ? null : 'safety');
             }}
             className={`hud-btn ${activeTab === 'safety' ? 'hud-btn-active' : ''} ${
@@ -1816,6 +2194,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setGmailOpen(false);
+              setSocialOpen(false);
               setActiveTab(activeTab === 'config' ? null : 'config');
             }}
             className={`hud-btn ${activeTab === 'config' ? 'hud-btn-active' : ''}`}
@@ -1827,6 +2206,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setGmailOpen(false);
+              setSocialOpen(false);
               setActiveTab(activeTab === 'android' ? null : 'android');
             }}
             className={`hud-btn ${activeTab === 'android' ? 'hud-btn-active' : ''}`}
@@ -1894,6 +2274,10 @@ export default function App() {
                 ? 'SPEAKING'
                 : isSending
                 ? 'REASONING'
+                : wakeWordStatus === 'active'
+                ? 'SAY “MONDAY”'
+                : wakeWordStatus === 'denied'
+                ? 'CLICK CORE TO ENABLE MIC'
                 : 'CLICK CORE TO SPEAK'}
             </p>
           </div>
@@ -1939,6 +2323,19 @@ export default function App() {
         />
       )}
 
+      {/* Free YouTube / Music & Web Search HUD Dock */}
+      {!activeReport && (youtubeState || searchState) && (
+        <MediaHudDock
+          youtubeState={youtubeState}
+          searchState={searchState}
+          onSelectVideo={(idx) =>
+            setYoutubeState((prev) => (prev ? { ...prev, activeIndex: idx } : prev))
+          }
+          onCloseYoutube={() => setYoutubeState(null)}
+          onCloseSearch={() => setSearchState(null)}
+        />
+      )}
+
       {/* Quick Inline Message Input above Bottom Meter */}
       {quickPromptOpen && !activeTab && (
         <form
@@ -1948,12 +2345,7 @@ export default function App() {
             if (!val || isSending) return;
             setQuickPrompt('');
             setQuickPromptOpen(false);
-            const match = /^(?:research|report on)\s+(.+)/i.exec(val);
-            if (match && match[1].trim().length > 2) {
-              await startResearch(match[1].trim());
-            } else {
-              await sendMessage(val);
-            }
+            await dispatchUserInput(val, 'desktop');
           }}
           className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl hud-frame p-2 flex gap-2 shadow-2xl"
         >
@@ -1962,7 +2354,7 @@ export default function App() {
             type="text"
             value={quickPrompt}
             onChange={(e) => setQuickPrompt(e.target.value)}
-            placeholder={`Ask ${state.config.ownerName}'s MONDAY or type "research <topic>"...`}
+            placeholder={`Ask MONDAY, "play <song> on YouTube", "search <topic>", or "research <topic>"...`}
             className="flex-1 bg-transparent px-2.5 py-1.5 text-[13px] text-white placeholder:text-slate-500 focus:outline-none"
           />
           <button type="submit" disabled={!quickPrompt.trim() || isSending} className="hud-btn flex items-center gap-1">
@@ -1983,7 +2375,7 @@ export default function App() {
         isSending={isSending}
         wakeWordStatus={wakeWordStatus}
         onClose={() => setActiveTab(null)}
-        onSendMessage={(txt) => sendMessage(txt, 'desktop')}
+        onSendMessage={(txt) => dispatchUserInput(txt, 'desktop')}
         onStartResearch={startResearch}
         onClearHistory={clearHistory}
         onPresentReport={(id) => void setActiveReport(id)}
@@ -2023,10 +2415,38 @@ export default function App() {
         gmailToken={gmailToken}
         isSigningIn={gmailSigningIn}
         authNotice={gmailAuthNotice}
+        voiceCommand={gmailVoiceCmd}
+        onVoiceCommandHandled={(id) =>
+          setGmailVoiceCmd((prev) => (prev && prev.id === id ? null : prev))
+        }
+        onSpeak={(text) => {
+          setCaption(text);
+          setCaptionSpeaker('monday');
+          if (!mutedRef.current) void speakText(text);
+        }}
         onSignIn={handleGmailSignIn}
         onSignOut={handleGmailSignOut}
         onTokenExpired={handleGmailTokenExpired}
         onClose={() => setGmailOpen(false)}
+        onAskMonday={(prompt) => {
+          setActiveTab('history');
+          void sendMessage(prompt, 'desktop');
+        }}
+      />
+
+      {/* Social Media Hub Slide-Over Drawer (OAuth Discord/Reddit + Voice Drafts) */}
+      <SocialHubPanel
+        open={socialOpen}
+        voiceCommand={socialVoiceCmd}
+        onVoiceCommandHandled={(id) =>
+          setSocialVoiceCmd((prev) => (prev && prev.id === id ? null : prev))
+        }
+        onClose={() => setSocialOpen(false)}
+        onSpeak={(text) => {
+          setCaption(text);
+          setCaptionSpeaker('monday');
+          if (!mutedRef.current) void speakText(text);
+        }}
         onAskMonday={(prompt) => {
           setActiveTab('history');
           void sendMessage(prompt, 'desktop');

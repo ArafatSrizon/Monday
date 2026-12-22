@@ -29,12 +29,17 @@ import {
   type GmailMessageSummary,
 } from '../lib/gmailApi';
 
+import type { GmailVoiceCommand } from '../../shared/types';
+
 interface GmailPanelProps {
   open: boolean;
   gmailUser: User | null;
   gmailToken: string | null;
   isSigningIn: boolean;
   authNotice: string | null;
+  voiceCommand?: GmailVoiceCommand | null;
+  onVoiceCommandHandled?: (id: number) => void;
+  onSpeak?: (text: string) => void;
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onTokenExpired: (message: string) => void;
@@ -159,6 +164,158 @@ export function GmailPanel(props: GmailPanelProps) {
       setListError(null);
     }
   }, [gmailToken]);
+
+  // Execute voice commands routed from App.tsx (always keeps explicit confirm modal for send/trash/delete)
+  const { voiceCommand, onVoiceCommandHandled, onSpeak } = props;
+  useEffect(() => {
+    if (!open || !voiceCommand) return;
+    if (!gmailToken) {
+      onSpeak?.('Sign in to Google in the Gmail panel first, boss—then I can read and draft everything by voice.');
+      onVoiceCommandHandled?.(voiceCommand.id);
+      return;
+    }
+
+    const run = async () => {
+      try {
+        switch (voiceCommand.kind) {
+          case 'inbox':
+          case 'starred':
+          case 'sent':
+          case 'drafts':
+          case 'unread': {
+            const targetFolder: GmailFolder =
+              voiceCommand.kind === 'starred'
+                ? 'STARRED'
+                : voiceCommand.kind === 'sent'
+                ? 'SENT'
+                : voiceCommand.kind === 'drafts'
+                ? 'DRAFT'
+                : 'INBOX';
+            const q = voiceCommand.kind === 'unread' ? 'is:unread' : '';
+            setSelected(null);
+            setComposing(false);
+            setFolder(targetFolder);
+            setSearchDraft(q);
+            setActiveQuery(q);
+            const items = await listGmailMessages(gmailToken, { folder: targetFolder, query: q, maxResults: 10 });
+            setMessages(items);
+            if (items.length === 0) {
+              onSpeak?.(
+                voiceCommand.kind === 'unread'
+                  ? 'Inbox zero for unread messages, boss. Impressive.'
+                  : `Nothing in your ${targetFolder.toLowerCase()} folder right now, boss.`
+              );
+            } else {
+              const top = items.slice(0, 3).map((m, idx) => `${idx + 1}: from ${extractSenderLabel(m.from)}, ${m.subject}`).join('. ');
+              const label = voiceCommand.kind === 'unread' ? 'unread emails' : `messages in ${targetFolder.toLowerCase()}`;
+              onSpeak?.(`You have ${items.length} ${label}, boss. ${top}. Say read email 1 to hear more.`);
+            }
+            break;
+          }
+          case 'search': {
+            const q = voiceCommand.query || '';
+            setSelected(null);
+            setComposing(false);
+            setFolder('INBOX');
+            setSearchDraft(q);
+            setActiveQuery(q);
+            const items = await listGmailMessages(gmailToken, { folder: 'INBOX', query: q, maxResults: 10 });
+            setMessages(items);
+            onSpeak?.(
+              items.length === 0
+                ? `No emails matched ${q}, boss.`
+                : `Found ${items.length} emails matching ${q}. Top one is from ${extractSenderLabel(items[0].from)}: ${items[0].subject}.`
+            );
+            break;
+          }
+          case 'read-index': {
+            const idx = voiceCommand.index ?? 0;
+            const list = messages.length > 0 ? messages : await listGmailMessages(gmailToken, { folder, query: activeQuery, maxResults: 10 });
+            const target = list[idx];
+            if (!target) {
+              onSpeak?.(`I couldn't find email number ${idx + 1}, boss.`);
+              break;
+            }
+            setComposing(false);
+            const detail = await getGmailMessage(gmailToken, target.id);
+            setSelected(detail);
+            if (detail.unread) {
+              await modifyGmailLabels(gmailToken, detail.id, [], ['UNREAD']);
+              setMessages((prev) => prev.map((m) => (m.id === detail.id ? { ...m, unread: false } : m)));
+            }
+            const spokenBody = detail.bodyText.replace(/\s+/g, ' ').trim().slice(0, 420);
+            onSpeak?.(`From ${extractSenderLabel(detail.from)}. Subject: ${detail.subject}. ${spokenBody || detail.snippet}`);
+            break;
+          }
+          case 'compose': {
+            setSelected(null);
+            setDraftTo(voiceCommand.to || '');
+            setDraftSubject(voiceCommand.subject || '');
+            setDraftBody(voiceCommand.body || '');
+            setDraftThreadId(undefined);
+            setComposing(true);
+            onSpeak?.(
+              voiceCommand.to
+                ? `Draft staged for ${voiceCommand.to}, boss. Review it on screen before hitting send.`
+                : 'Composer is open on screen, boss.'
+            );
+            break;
+          }
+          case 'reply': {
+            if (!selected) {
+              onSpeak?.('Open an email first so I know who we are replying to, boss.');
+              break;
+            }
+            const addrMatch = /<([^>]+)>/.exec(selected.from);
+            setDraftTo((addrMatch ? addrMatch[1] : selected.from).trim());
+            setDraftSubject(selected.subject.toLowerCase().startsWith('re:') ? selected.subject : `Re: ${selected.subject}`);
+            setDraftBody(
+              `${voiceCommand.body || ''}\n\n--- On ${selected.date}, ${selected.from} wrote ---\n${selected.bodyText.slice(0, 600)}`
+            );
+            setDraftThreadId(selected.threadId);
+            setComposing(true);
+            onSpeak?.('Reply draft is ready for your approval on screen, boss. I never send without your click.');
+            break;
+          }
+          case 'star-index': {
+            const target = selected || messages[voiceCommand.index ?? 0];
+            if (!target) {
+              onSpeak?.('No email selected to star, boss.');
+              break;
+            }
+            await modifyGmailLabels(gmailToken, target.id, target.starred ? [] : ['STARRED'], target.starred ? ['STARRED'] : []);
+            const nextStar = !target.starred;
+            setMessages((prev) => prev.map((m) => (m.id === target.id ? { ...m, starred: nextStar } : m)));
+            setSelected((prev) => (prev && prev.id === target.id ? { ...prev, starred: nextStar } : prev));
+            onSpeak?.(nextStar ? `Starred ${target.subject}, boss.` : `Removed star from ${target.subject}.`);
+            break;
+          }
+          case 'trash-index': {
+            const target = selected || messages[voiceCommand.index ?? 0];
+            if (!target) {
+              onSpeak?.('No email selected to move to Trash, boss.');
+              break;
+            }
+            // Explicit confirmation modal is mandatory — never silent trash!
+            setConfirmState({ kind: 'trash', message: target });
+            onSpeak?.(`Staged confirmation to trash "${target.subject}", boss. Tap confirm if you want it gone.`);
+            break;
+          }
+        }
+      } catch (err) {
+        if (err instanceof GmailAuthError) {
+          props.onTokenExpired(err.message);
+        } else {
+          setActionMsg({ text: err instanceof Error ? err.message : 'Gmail voice command failed.', tone: 'err' });
+        }
+      } finally {
+        onVoiceCommandHandled?.(voiceCommand.id);
+      }
+    };
+
+    void run();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceCommand?.id, open, gmailToken]);
 
   if (!open) return null;
 
