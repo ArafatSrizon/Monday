@@ -24,6 +24,9 @@ export const DEFAULT_CONFIG: MondayConfig = {
     listeningMode: 'push-to-talk',
     preferredMicId: '',
     preferredSpeakerId: '',
+    localTtsFallback: true,
+    endpointSilenceMs: 900,
+    ttsFirstChunkTimeoutMs: 3000,
   },
 };
 

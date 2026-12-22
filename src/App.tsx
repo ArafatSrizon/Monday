@@ -16,6 +16,7 @@ import type {
   PairingCode,
   PendingApproval,
   PermissionSettings,
+  PipelineHealthSnapshot,
   ResearchProgress,
   SystemTelemetry,
   VoiceSettings,
@@ -45,6 +46,8 @@ import {
   type AudioAnalyzerBuffers,
 } from './lib/audioAnalyzer';
 import { createLocalWakeWordController } from './lib/localWakeWord';
+import { StreamingSpeechQueue } from './lib/voiceQueue';
+import { drainCompleteSentences } from '../shared/sentenceSplit';
 
 const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   speed: 1.0,
@@ -56,6 +59,9 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   listeningMode: 'push-to-talk',
   preferredMicId: '',
   preferredSpeakerId: '',
+  localTtsFallback: true,
+  endpointSilenceMs: 900,
+  ttsFirstChunkTimeoutMs: 3000,
 };
 
 type SpeechRecognitionLike = {
@@ -186,6 +192,20 @@ export default function App() {
   const submittedTurnRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const authTokenRef = useRef<string | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const streamMsgIdRef = useRef<string | null>(null);
+  const speechQueueRef = useRef<StreamingSpeechQueue | null>(null);
+  const sttEndMsRef = useRef<number | null>(null);
+  const sttDurationMsRef = useRef<number | null>(null);
+  const turnStartMsRef = useRef<number>(0);
+  const vadTimerRef = useRef<number>(0);
+  const lastVoiceActiveMsRef = useRef<number>(0);
+  const heardSpeechRef = useRef<boolean>(false);
+  const apiFetchRef = useRef<(input: string, init?: RequestInit) => Promise<Response>>(
+    () => Promise.reject(new Error('apiFetch not ready'))
+  );
+  const showErrorRef = useRef<(msg: string) => void>(() => {});
 
   useEffect(() => {
     authTokenRef.current = sessionToken;
@@ -262,9 +282,61 @@ export default function App() {
     }, 6500);
   }, [flashCoreState]);
 
+  const ensureOutputAnalyser = useCallback((): AnalyserNode | null => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return null;
+    if (!outputAnalyserRef.current) {
+      try {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.72;
+        analyser.connect(ctx.destination);
+        outputAnalyserRef.current = analyser;
+        outputBuffersRef.current = createAnalyzerBuffers(analyser, 72);
+      } catch {
+        return null;
+      }
+    }
+    return outputAnalyserRef.current;
+  }, []);
+
+  const reportClientTiming = useCallback((payload: {
+    turnId: string;
+    sttMs?: number | null;
+    firstAudioMs?: number | null;
+    totalMs?: number | null;
+    interruptMs?: number | null;
+    ttsProvider?: string;
+    ttsFallbackUsed?: boolean;
+    ttsFailures?: number;
+    sentenceCount?: number;
+    cancelled?: boolean;
+  }) => {
+    void apiFetchRef.current('/api/metrics/pipeline', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }, []);
+
   const stopSpeech = useCallback((markInterrupted = false) => {
-    const wasSpeaking = isSpeakingRef.current;
+    const t0 = performance.now();
+    const wasSpeaking = isSpeakingRef.current || Boolean(speechQueueRef.current?.isActive());
+    const wasStreaming = Boolean(chatAbortRef.current);
+    const interruptedTurnId = activeTurnIdRef.current || speechQueueRef.current?.getActiveTurnId() || '';
     speechSeqRef.current += 1;
+
+    if (chatAbortRef.current) {
+      try {
+        chatAbortRef.current.abort();
+      } catch {
+        // already aborted
+      }
+      chatAbortRef.current = null;
+      setIsSending(false);
+    }
+
+    const qCancelMs = speechQueueRef.current ? speechQueueRef.current.cancel() : 0;
+
     if (audioElRef.current) {
       audioElRef.current.pause();
       audioElRef.current.currentTime = 0;
@@ -279,10 +351,19 @@ export default function App() {
     resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
     setIsSpeaking(false);
     setAudioLevel(0);
-    if (markInterrupted && wasSpeaking) {
+
+    if (markInterrupted && (wasSpeaking || wasStreaming)) {
+      const interruptMs = Math.max(qCancelMs, Math.round(performance.now() - t0));
       flashCoreState('interrupted', 900);
+      if (interruptedTurnId) {
+        reportClientTiming({
+          turnId: interruptedTurnId,
+          interruptMs,
+          cancelled: true,
+        });
+      }
     }
-  }, [flashCoreState]);
+  }, [flashCoreState, reportClientTiming]);
 
   const cleanupMicStream = useCallback(() => {
     if (micStreamRef.current) {
@@ -406,193 +487,132 @@ export default function App() {
     [clearAuthSession]
   );
 
-  // Natural spoken response via Gemini TTS (audio/wav), with visible error handling & autoplay recovery
+  useEffect(() => {
+    apiFetchRef.current = apiFetch;
+  }, [apiFetch]);
+
+  useEffect(() => {
+    showErrorRef.current = showError;
+  }, [showError]);
+
+  const startOutputMeter = useCallback(() => {
+    if (speakAnimRef.current) cancelAnimationFrame(speakAnimRef.current);
+    const loop = () => {
+      if (!isSpeakingRef.current || stopFlagRef.current) {
+        speakAnimRef.current = 0;
+        return;
+      }
+      const analyser = outputAnalyserRef.current;
+      const buffers = outputBuffersRef.current;
+      if (analyser && buffers) {
+        const metrics = sampleAnalyserMetrics(analyser, buffers, audioMetricsRef.current, 1.85);
+        spectrumBinsRef.current = buffers.spectrumBins;
+        setAudioLevel(metrics.rms);
+        setPeakLevel((prev) => Math.max(prev * 0.992, metrics.peak));
+      }
+      speakAnimRef.current = requestAnimationFrame(loop);
+    };
+    speakAnimRef.current = requestAnimationFrame(loop);
+  }, []);
+
+  // Initialize persistent concurrent sentence-level streaming TTS queue once
+  useEffect(() => {
+    const queue = new StreamingSpeechQueue({
+      getAudioContext: () => audioCtxRef.current,
+      getAnalyser: () => ensureOutputAnalyser(),
+      getVoiceSettings: () => voiceSettingsRef.current,
+      isMutedOrStopped: () => mutedRef.current || stopFlagRef.current || !ttsEnabledRef.current,
+      apiFetch: (input, init) => apiFetchRef.current(input, init),
+      onSpeakingChange: (speaking) => {
+        isSpeakingRef.current = speaking;
+        setIsSpeaking(speaking);
+        if (speaking) {
+          startOutputMeter();
+        } else {
+          if (speakAnimRef.current) {
+            cancelAnimationFrame(speakAnimRef.current);
+            speakAnimRef.current = 0;
+          }
+          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
+          setAudioLevel(0);
+        }
+      },
+      onFirstAudio: (latencyMs, provider, fallbackUsed) => {
+        const turnId = activeTurnIdRef.current;
+        console.log(`[MONDAY Pipeline] firstAudio=${latencyMs}ms provider=${provider} fallback=${fallbackUsed}`);
+        if (turnId) {
+          reportClientTiming({
+            turnId,
+            firstAudioMs: latencyMs,
+            ttsProvider: provider,
+            ttsFallbackUsed: fallbackUsed,
+          });
+        }
+      },
+      onQueueComplete: (stats) => {
+        const totalMs = turnStartMsRef.current > 0 ? Date.now() - turnStartMsRef.current : null;
+        if (stats.turnId) {
+          reportClientTiming({
+            turnId: stats.turnId,
+            sttMs: sttDurationMsRef.current,
+            firstAudioMs: stats.firstAudioMs,
+            totalMs,
+            ttsProvider: stats.ttsProvider,
+            ttsFallbackUsed: stats.ttsFallbackUsed,
+            ttsFailures: stats.ttsFailures,
+            sentenceCount: stats.sentenceCount,
+            cancelled: stats.cancelled,
+          });
+        }
+        sttDurationMsRef.current = null;
+      },
+      onTtsFailure: (message, fatal) => {
+        if (fatal) {
+          showErrorRef.current(message);
+        } else {
+          console.warn('[MONDAY TTS Fallback]', message);
+        }
+      },
+    });
+    speechQueueRef.current = queue;
+    return () => {
+      queue.cancel();
+      speechQueueRef.current = null;
+    };
+  }, [ensureOutputAnalyser, reportClientTiming, startOutputMeter]);
+
+  // Natural spoken response using the concurrent sentence-level streaming PCM TTS queue
   const speakText = useCallback(
     async (text: string) => {
       if (!text || mutedRef.current || stopFlagRef.current || !ttsEnabledRef.current) {
-        console.log('[MONDAY Voice] 7. tts skipped', {
-          hasText: Boolean(text),
-          muted: mutedRef.current,
-          stopped: stopFlagRef.current,
-          ttsEnabled: ttsEnabledRef.current,
-        });
         return;
       }
-
+      unlockAudio();
       stopSpeech();
-      const seq = speechSeqRef.current;
       setPendingReplayText(null);
-      setIsSpeaking(true);
       setCoreEngaged(true);
       setCaption(text);
       setCaptionSpeaker('monday');
 
-      console.log(`[MONDAY Voice] 7. tts request seq=${seq} chars=${text.length}`);
+      const queue = speechQueueRef.current;
+      if (!queue) return;
 
-      try {
-        const res = await apiFetch('/api/tts', {
-          method: 'POST',
-          body: JSON.stringify({ text }),
-        });
+      const replayTurnId = `replay_${Date.now().toString(36)}`;
+      activeTurnIdRef.current = replayTurnId;
+      turnStartMsRef.current = Date.now();
+      const qSeq = queue.beginTurn(replayTurnId, turnStartMsRef.current);
 
-        if (seq !== speechSeqRef.current || stopFlagRef.current || mutedRef.current) {
-          console.log(`[MONDAY Voice] 7. tts cancelled stale seq=${seq}`);
-          if (seq === speechSeqRef.current) setIsSpeaking(false);
-          return;
-        }
-        if (res.status === 204) {
-          setIsSpeaking(false);
-          return;
-        }
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errBody.error || `TTS HTTP ${res.status}`);
-        }
-
-        const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
-        if (seq !== speechSeqRef.current || stopFlagRef.current || mutedRef.current) {
-          if (seq === speechSeqRef.current) setIsSpeaking(false);
-          return;
-        }
-        if (!data.audioBase64) {
-          throw new Error('TTS returned empty audio.');
-        }
-
-        console.log(`[MONDAY Voice] 8. playback starting seq=${seq} mime=${data.mimeType || 'audio/wav'}`);
-        const vs = voiceSettingsRef.current;
-
-        // Reuse a single persistent HTMLAudioElement so MediaElementAudioSourceNode binds once
-        let audio = audioElRef.current;
-        if (!audio) {
-          audio = new Audio();
-          audio.preload = 'auto';
-          audio.crossOrigin = 'anonymous';
-          audioElRef.current = audio;
-        }
-        audio.src = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
-        audio.volume = Math.max(0, Math.min(1, vs.volume));
-        audio.playbackRate = Math.max(0.75, Math.min(1.35, vs.speed));
-
-        const setSinkIdFn = (audio as { setSinkId?: (id: string) => Promise<void> }).setSinkId;
-        if (typeof setSinkIdFn === 'function' && vs.preferredSpeakerId) {
-          void setSinkIdFn.call(audio, vs.preferredSpeakerId).catch(() => {});
-        }
-
-        // Attach real Web Audio API AnalyserNode -> destination once per element
-        let analyser = outputAnalyserRef.current;
-        let buffers = outputBuffersRef.current;
-        if (audioCtxRef.current) {
-          if (audioCtxRef.current.state === 'suspended') {
-            await audioCtxRef.current.resume().catch(() => {});
-          }
-          if (!outputSourceRef.current) {
-            try {
-              const src = audioCtxRef.current.createMediaElementSource(audio);
-              const nextAnalyser = audioCtxRef.current.createAnalyser();
-              nextAnalyser.fftSize = 512;
-              nextAnalyser.smoothingTimeConstant = 0.72;
-              src.connect(nextAnalyser);
-              nextAnalyser.connect(audioCtxRef.current.destination);
-              outputSourceRef.current = src;
-              outputAnalyserRef.current = nextAnalyser;
-              outputBuffersRef.current = createAnalyzerBuffers(nextAnalyser, 72);
-            } catch {
-              // Element already connected or unsupported in restricted environment
-            }
-          }
-          analyser = outputAnalyserRef.current;
-          buffers = outputBuffersRef.current;
-        }
-
-        const sampleOutput = () => {
-          if (
-            seq !== speechSeqRef.current ||
-            !audioElRef.current ||
-            audioElRef.current.paused ||
-            stopFlagRef.current
-          ) {
-            return;
-          }
-          if (analyser && buffers) {
-            const metrics = sampleAnalyserMetrics(analyser, buffers, audioMetricsRef.current, 1.85);
-            spectrumBinsRef.current = buffers.spectrumBins;
-            setAudioLevel(metrics.rms);
-            setPeakLevel((prev) => Math.max(prev * 0.992, metrics.peak));
-          }
-          speakAnimRef.current = requestAnimationFrame(sampleOutput);
-        };
-
-        audio.onended = () => {
-          if (seq !== speechSeqRef.current) return;
-          console.log(`[MONDAY Voice] 8. playback complete seq=${seq}`);
-          if (speakAnimRef.current) {
-            cancelAnimationFrame(speakAnimRef.current);
-            speakAnimRef.current = 0;
-          }
-          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
-          setIsSpeaking(false);
-          setAudioLevel(0);
-        };
-        audio.onerror = () => {
-          if (seq !== speechSeqRef.current) return;
-          if (speakAnimRef.current) {
-            cancelAnimationFrame(speakAnimRef.current);
-            speakAnimRef.current = 0;
-          }
-          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
-          showError('Audio output playback failed.');
-          setPendingReplayText(text);
-          setIsSpeaking(false);
-          setAudioLevel(0);
-        };
-
-        try {
-          await audio.play();
-          speakAnimRef.current = requestAnimationFrame(sampleOutput);
-        } catch (playErr) {
-          const playMsg = playErr instanceof Error ? playErr.message : String(playErr);
-          console.warn('[MONDAY Voice] 8. audio.play blocked:', playMsg);
-          resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
-          setPendingReplayText(text);
-          setIsSpeaking(false);
-          setAudioLevel(0);
-          showError('Browser blocked automatic audio playback — click Play Reply.');
-        }
-      } catch (ttsErr) {
-        const ttsMsg = ttsErr instanceof Error ? ttsErr.message : 'TTS failed';
-        console.warn('[MONDAY Voice] 7. Gemini TTS failed, attempting browser speech:', ttsMsg);
-        if (seq !== speechSeqRef.current || stopFlagRef.current || mutedRef.current) {
-          return;
-        }
-        // Fallback to browser SpeechSynthesis if Gemini TTS endpoint errors
-        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-          const utter = new SpeechSynthesisUtterance(text);
-          utter.rate = Math.max(0.75, Math.min(1.35, voiceSettingsRef.current.speed));
-          utter.volume = Math.max(0, Math.min(1, voiceSettingsRef.current.volume));
-          utter.lang = voiceSettingsRef.current.languagePreference === 'bn-BD' ? 'bn-BD' : 'en-US';
-          utter.onend = () => {
-            if (seq !== speechSeqRef.current) return;
-            resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
-            setIsSpeaking(false);
-            setAudioLevel(0);
-          };
-          utter.onerror = (e) => {
-            if (seq !== speechSeqRef.current) return;
-            resetAudioMetrics(audioMetricsRef.current, spectrumBinsRef.current);
-            showError(`Voice output failed (${ttsMsg}; speechSynthesis: ${e.error}).`);
-            setPendingReplayText(text);
-            setIsSpeaking(false);
-            setAudioLevel(0);
-          };
-          window.speechSynthesis.speak(utter);
-        } else {
-          showError(`Voice synthesis error: ${ttsMsg}`);
-          setPendingReplayText(text);
-          setIsSpeaking(false);
+      const { sentences } = drainCompleteSentences(text, { flush: true, minChars: 16, maxChars: 200 });
+      if (sentences.length === 0) {
+        queue.enqueue(qSeq, text);
+      } else {
+        for (const s of sentences) {
+          queue.enqueue(qSeq, s);
         }
       }
+      queue.sealTurn(qSeq);
     },
-    [apiFetch, showError, stopSpeech]
+    [stopSpeech, unlockAudio]
   );
 
   // Check host auth status on boot and automatically open a direct owner session when passcode login is disabled
@@ -675,6 +695,12 @@ export default function App() {
           const msg = evt.payload as ChatMessage;
           setState((prev) => {
             if (prev.messages.some((m) => m.id === msg.id)) return prev;
+            const streamingId = msg.role === 'assistant' ? streamMsgIdRef.current : null;
+            if (streamingId) {
+              streamMsgIdRef.current = null;
+              const filtered = prev.messages.filter((m) => m.id !== streamingId);
+              return { ...prev, messages: [...filtered, msg].slice(-120) };
+            }
             return { ...prev, messages: [...prev.messages, msg].slice(-120) };
           });
           setCaption(msg.content);
@@ -834,53 +860,194 @@ export default function App() {
       const cleaned = text.trim();
       if (!cleaned) return;
       unlockAudio();
+
+      // Interrupt any active response/speech before launching the new turn
+      stopSpeech(isSpeakingRef.current || Boolean(chatAbortRef.current));
+
+      const turnId = `turn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      activeTurnIdRef.current = turnId;
+      turnStartMsRef.current = Date.now();
+      const abortCtrl = new AbortController();
+      chatAbortRef.current = abortCtrl;
+
+      const tempAssistantId = `stream_${turnId}`;
+      streamMsgIdRef.current = tempAssistantId;
+
+      const isVoice = sourceOverride === 'voice-desktop' || sourceOverride === 'voice-android';
+      const canSpeak = !mutedRef.current && !stopFlagRef.current && ttsEnabledRef.current;
+      const queue = speechQueueRef.current;
+      const qSeq = canSpeak && queue ? queue.beginTurn(turnId, turnStartMsRef.current) : -1;
+
       setIsSending(true);
       setCoreEngaged(true);
       setCaption(cleaned);
       setCaptionSpeaker('owner');
+      setPendingReplayText(null);
 
-      const isVoice = sourceOverride === 'voice-desktop' || sourceOverride === 'voice-android';
-      console.log(`[MONDAY Voice] 5. sending transcript to /api/chat voice=${isVoice} text="${cleaned}"`);
+      console.log(`[MONDAY Pipeline] turn=${turnId} streaming /api/chat/stream voice=${isVoice}`);
+
+      let streamedText = '';
+      let streamDone = false;
 
       try {
-        const res = await apiFetch('/api/chat', {
+        const res = await apiFetch('/api/chat/stream', {
           method: 'POST',
-          body: JSON.stringify({ message: cleaned, voice: isVoice }),
+          body: JSON.stringify({ message: cleaned, voice: isVoice, turnId }),
+          signal: abortCtrl.signal,
         });
-        const data = (await res.json()) as {
-          error?: string;
-          reply?: ChatMessage;
-          presentReportId?: string;
-          searchFallbackUsed?: boolean;
-        };
-        if (!res.ok) {
-          const msg = data.error || `AI backend returned HTTP ${res.status}.`;
+
+        if (!res.ok || !res.body) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          const msg = errData.error || `AI backend returned HTTP ${res.status}.`;
           setCaption(`Error: ${msg}`);
           setCaptionSpeaker('system');
           showError(msg);
+          if (qSeq >= 0) queue?.cancel();
           return;
         }
-        console.log(`[MONDAY Voice] 6. AI reply received (${data.reply?.content?.length || 0} chars)`);
-        if (data.presentReportId) {
-          setState((prev) => ({ ...prev, activeReportId: data.presentReportId! }));
-        }
-        if (data.reply?.content) {
-          setCaption(data.reply.content);
-          setCaptionSpeaker('monday');
-          if (!mutedRef.current) {
-            await speakText(data.reply.content);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuf = '';
+        let currentEvent = 'message';
+
+        const handleSseEvent = (eventName: string, rawData: string) => {
+          if (chatAbortRef.current !== abortCtrl) return;
+          let payload: Record<string, unknown> = {};
+          try {
+            payload = JSON.parse(rawData) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (eventName === 'delta') {
+            const deltaText = typeof payload.text === 'string' ? payload.text : '';
+            if (!deltaText) return;
+            streamedText += deltaText;
+            setCaption(streamedText);
+            setCaptionSpeaker('monday');
+            setState((prev) => {
+              const idx = prev.messages.findIndex((m) => m.id === tempAssistantId);
+              if (idx >= 0) {
+                const updated = [...prev.messages];
+                updated[idx] = { ...updated[idx], content: streamedText };
+                return { ...prev, messages: updated };
+              }
+              const msgSource: ChatMessage['source'] = isVoice
+                ? mobileMode
+                  ? 'voice-android'
+                  : 'voice-desktop'
+                : mobileMode
+                ? 'android'
+                : 'desktop';
+              return {
+                ...prev,
+                messages: [
+                  ...prev.messages,
+                  {
+                    id: tempAssistantId,
+                    role: 'assistant' as const,
+                    content: streamedText,
+                    source: msgSource,
+                    timestamp: new Date().toISOString(),
+                    permissionLevel: 0 as const,
+                  },
+                ].slice(-120),
+              };
+            });
+          } else if (eventName === 'sentence') {
+            const sentenceText = typeof payload.text === 'string' ? payload.text : '';
+            if (sentenceText && qSeq >= 0 && queue) {
+              queue.enqueue(qSeq, sentenceText);
+            }
+          } else if (eventName === 'done') {
+            streamDone = true;
+            const reply = payload.reply as ChatMessage | undefined;
+            const presentReportId = typeof payload.presentReportId === 'string' ? payload.presentReportId : undefined;
+            if (presentReportId) {
+              setState((prev) => ({ ...prev, activeReportId: presentReportId }));
+            }
+            if (reply) {
+              setCaption(reply.content);
+              setCaptionSpeaker('monday');
+              setState((prev) => {
+                const withoutTemp = prev.messages.filter((m) => m.id !== tempAssistantId && m.id !== reply.id);
+                return { ...prev, messages: [...withoutTemp, reply].slice(-120) };
+              });
+              streamMsgIdRef.current = null;
+            }
+            if (qSeq >= 0 && queue) {
+              queue.sealTurn(qSeq);
+            } else {
+              reportClientTiming({
+                turnId,
+                sttMs: sttDurationMsRef.current,
+                totalMs: Date.now() - turnStartMsRef.current,
+              });
+              sttDurationMsRef.current = null;
+            }
+          } else if (eventName === 'error') {
+            const errMsg = typeof payload.error === 'string' ? payload.error : 'AI streaming error.';
+            setCaption(`Error: ${errMsg}`);
+            setCaptionSpeaker('system');
+            showError(errMsg);
+            if (qSeq >= 0 && queue) queue.cancel();
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+
+          let sepIdx: number;
+          while ((sepIdx = sseBuf.indexOf('\n\n')) !== -1) {
+            const rawBlock = sseBuf.slice(0, sepIdx);
+            sseBuf = sseBuf.slice(sepIdx + 2);
+            const lines = rawBlock.split('\n');
+            currentEvent = 'message';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length > 0) {
+              handleSseEvent(currentEvent, dataLines.join('\n'));
+            }
           }
         }
+
+        if (!streamDone && qSeq >= 0 && queue) {
+          queue.sealTurn(qSeq);
+        }
       } catch (err) {
+        if (abortCtrl.signal.aborted) {
+          // Clean user interruption; do not surface error toast
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Network error reaching MONDAY host.';
         setCaption(`Error: ${msg}`);
         setCaptionSpeaker('system');
         showError(msg);
+        if (qSeq >= 0 && queue) queue.cancel();
       } finally {
-        setIsSending(false);
+        if (chatAbortRef.current === abortCtrl) {
+          chatAbortRef.current = null;
+          setIsSending(false);
+        }
+        if (streamMsgIdRef.current === tempAssistantId) {
+          setState((prev) => ({
+            ...prev,
+            messages: prev.messages.filter((m) => m.id !== tempAssistantId),
+          }));
+          streamMsgIdRef.current = null;
+        }
       }
     },
-    [apiFetch, showError, speakText, unlockAudio]
+    [apiFetch, mobileMode, reportClientTiming, showError, stopSpeech, unlockAudio]
   );
 
   const startResearch = useCallback(
@@ -950,6 +1117,9 @@ export default function App() {
         : true;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       micStreamRef.current = stream;
+      heardSpeechRef.current = false;
+      lastVoiceActiveMsRef.current = 0;
+      sttEndMsRef.current = null;
       if (audioCtxRef.current) {
         if (audioCtxRef.current.state === 'suspended') {
           await audioCtxRef.current.resume().catch(() => {});
@@ -967,6 +1137,32 @@ export default function App() {
           spectrumBinsRef.current = buffers.spectrumBins;
           setAudioLevel(metrics.rms);
           setPeakLevel((prev) => Math.max(prev * 0.992, metrics.peak));
+
+          // Lightweight Voice Activity Detection (VAD) for crisp low-latency endpointing
+          const nowMs = Date.now();
+          const silenceThresholdMs = Math.max(
+            500,
+            Math.min(2200, voiceSettingsRef.current.endpointSilenceMs ?? 900)
+          );
+          if (metrics.rms > 0.045) {
+            heardSpeechRef.current = true;
+            lastVoiceActiveMsRef.current = nowMs;
+          } else if (
+            heardSpeechRef.current &&
+            lastVoiceActiveMsRef.current > 0 &&
+            latestTranscriptRef.current.trim().length > 0 &&
+            nowMs - lastVoiceActiveMsRef.current >= silenceThresholdMs &&
+            recognitionRef.current
+          ) {
+            if (!sttEndMsRef.current) sttEndMsRef.current = lastVoiceActiveMsRef.current;
+            try {
+              recognitionRef.current.stop();
+            } catch {
+              // already stopping
+            }
+            return;
+          }
+
           micRafRef.current = requestAnimationFrame(sampleMic);
         };
         micRafRef.current = requestAnimationFrame(sampleMic);
@@ -1040,11 +1236,18 @@ export default function App() {
     };
 
     rec.onend = () => {
+      if (vadTimerRef.current) {
+        window.clearTimeout(vadTimerRef.current);
+        vadTimerRef.current = 0;
+      }
       recognitionRef.current = null;
       cleanupMicStream();
 
       const spoken = (finalText || latestTranscriptRef.current).trim();
-      console.log(`[MONDAY Voice] 3. STT ended transcript="${spoken}" alreadySent=${submittedTurnRef.current}`);
+      const sttMs = sttEndMsRef.current ? Math.max(0, Date.now() - sttEndMsRef.current) : null;
+      sttDurationMsRef.current = sttMs;
+      sttEndMsRef.current = null;
+      console.log(`[MONDAY Pipeline] STT ended transcript="${spoken}" sttEndpointMs=${sttMs ?? 'n/a'} alreadySent=${submittedTurnRef.current}`);
 
       if (!spoken || submittedTurnRef.current || stopFlagRef.current) {
         return;
@@ -1414,6 +1617,26 @@ export default function App() {
       showError(d.error || 'Owner session required to clear history.');
     }
   }, [apiFetch, showError]);
+
+  const fetchPipelineHealth = useCallback(async (): Promise<PipelineHealthSnapshot | null> => {
+    try {
+      const res = await apiFetch('/api/metrics/pipeline');
+      if (!res.ok) return null;
+      return (await res.json()) as PipelineHealthSnapshot;
+    } catch {
+      return null;
+    }
+  }, [apiFetch]);
+
+  const resetBreakers = useCallback(async (): Promise<PipelineHealthSnapshot | null> => {
+    try {
+      const res = await apiFetch('/api/metrics/reset-breakers', { method: 'POST' });
+      if (!res.ok) return null;
+      return (await res.json()) as PipelineHealthSnapshot;
+    } catch {
+      return null;
+    }
+  }, [apiFetch]);
 
   const activeReport = state.reports.find((r) => r.id === state.activeReportId) || null;
   const pendingCount = state.approvals.filter((a) => a.status === 'pending').length;
@@ -1785,6 +2008,8 @@ export default function App() {
           url.searchParams.set('mode', 'mobile');
           window.history.replaceState({}, '', url.toString());
         }}
+        onFetchPipelineHealth={fetchPipelineHealth}
+        onResetBreakers={resetBreakers}
       />
 
       {/* Gmail Workspace Slide-Over Drawer (Live API, Confirm-Before-Send/Delete) */}

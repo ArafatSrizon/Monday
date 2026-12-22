@@ -30,6 +30,7 @@ import type {
   MondayAppState,
   MondayConfig,
   PermissionSettings,
+  PipelineHealthSnapshot,
   VoiceGender,
   VoiceSettings,
 } from '../../shared/types';
@@ -73,6 +74,8 @@ interface DesktopPanelsProps {
   onRenewSession: () => Promise<void>;
   onLogout: () => Promise<void>;
   onOpenMobileMode: () => void;
+  onFetchPipelineHealth?: () => Promise<PipelineHealthSnapshot | null>;
+  onResetBreakers?: () => Promise<PipelineHealthSnapshot | null>;
 }
 
 const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
@@ -85,6 +88,9 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   listeningMode: 'push-to-talk',
   preferredMicId: '',
   preferredSpeakerId: '',
+  localTtsFallback: true,
+  endpointSilenceMs: 900,
+  ttsFirstChunkTimeoutMs: 3000,
 };
 
 const LANGUAGE_OPTIONS: Array<{ id: LanguagePreference; label: string }> = [
@@ -133,6 +139,8 @@ export function DesktopPanels(props: DesktopPanelsProps) {
     speakers: [],
     sinkSelectionSupported: false,
   });
+  const [pipelineHealth, setPipelineHealth] = useState<PipelineHealthSnapshot | null>(null);
+  const [resettingBreakers, setResettingBreakers] = useState(false);
 
   useEffect(() => {
     if (activeTab !== 'config') return;
@@ -140,10 +148,15 @@ export function DesktopPanels(props: DesktopPanelsProps) {
     void listAudioDevices().then((lists) => {
       if (mounted) setAudioDevices(lists);
     });
+    if (props.onFetchPipelineHealth) {
+      void props.onFetchPipelineHealth().then((snap) => {
+        if (mounted && snap) setPipelineHealth(snap);
+      });
+    }
     return () => {
       mounted = false;
     };
-  }, [activeTab]);
+  }, [activeTab, props.onFetchPipelineHealth]);
 
   if (!activeTab) return null;
 
@@ -899,6 +912,60 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                     {voiceSettings.allowInterrupt ? 'On' : 'Off'}
                   </button>
                 </div>
+
+                <div className="flex items-center justify-between">
+                  <div className="min-w-0 pr-2">
+                    <p className="text-[12px] text-slate-200">Local Voice Fallback</p>
+                    <p className="text-[10px] text-slate-500">
+                      Switches to local browser speech only if cloud TTS fails or hits quota
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchVoiceSettings({ localTtsFallback: voiceSettings.localTtsFallback === false })
+                    }
+                    className={`hud-btn ${voiceSettings.localTtsFallback !== false ? 'hud-btn-active' : ''}`}
+                  >
+                    {voiceSettings.localTtsFallback !== false ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                <label className="block space-y-1 pt-0.5">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                    <span>VAD ENDPOINT SILENCE</span>
+                    <span className="text-slate-200 tabular-nums">
+                      {voiceSettings.endpointSilenceMs ?? 900}ms
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={500}
+                    max={2200}
+                    step={100}
+                    value={voiceSettings.endpointSilenceMs ?? 900}
+                    onChange={(e) => patchVoiceSettings({ endpointSilenceMs: Number(e.target.value) })}
+                    className="w-full accent-[#ff1f5a]"
+                  />
+                </label>
+
+                <label className="block space-y-1 pt-0.5">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                    <span>CLOUD TTS TIMEOUT</span>
+                    <span className="text-slate-200 tabular-nums">
+                      {voiceSettings.ttsFirstChunkTimeoutMs ?? 3000}ms
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1000}
+                    max={8000}
+                    step={250}
+                    value={voiceSettings.ttsFirstChunkTimeoutMs ?? 3000}
+                    onChange={(e) => patchVoiceSettings({ ttsFirstChunkTimeoutMs: Number(e.target.value) })}
+                    className="w-full accent-[#ff1f5a]"
+                  />
+                </label>
               </div>
 
               {/* Microphone & Speaker Device Selection */}
@@ -972,6 +1039,116 @@ export function DesktopPanels(props: DesktopPanelsProps) {
                 {state.telemetry.hostname} · {state.telemetry.platform} · Uptime {formatUptime(state.telemetry.uptimeSeconds)}
               </p>
             </div>
+
+            {/* Voice & AI Pipeline Diagnostics */}
+            {pipelineHealth && (
+              <div className="space-y-2.5 border-b border-slate-800 pb-5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+                    Voice Pipeline Diagnostics
+                  </span>
+                  <div className="flex gap-1.5">
+                    {props.onFetchPipelineHealth && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void props.onFetchPipelineHealth?.().then((snap) => {
+                            if (snap) setPipelineHealth(snap);
+                          });
+                        }}
+                        className="hud-btn text-[10px]"
+                      >
+                        Refresh
+                      </button>
+                    )}
+                    {props.onResetBreakers && (
+                      <button
+                        type="button"
+                        disabled={resettingBreakers}
+                        onClick={async () => {
+                          setResettingBreakers(true);
+                          try {
+                            const snap = await props.onResetBreakers?.();
+                            if (snap) setPipelineHealth(snap);
+                          } finally {
+                            setResettingBreakers(false);
+                          }
+                        }}
+                        className="hud-btn text-[10px]"
+                      >
+                        Reset Breakers
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 font-mono text-[10px] tabular-nums">
+                  <div className="border border-slate-800/80 p-2">
+                    <span className="text-slate-500">AVG FIRST TOKEN</span>
+                    <p className="text-white text-[14px] font-display mt-0.5">
+                      {pipelineHealth.summary.avgFirstTokenMs !== null ? `${pipelineHealth.summary.avgFirstTokenMs}ms` : '—'}
+                    </p>
+                  </div>
+                  <div className="border border-slate-800/80 p-2">
+                    <span className="text-slate-500">AVG FIRST AUDIO</span>
+                    <p className="text-white text-[14px] font-display mt-0.5">
+                      {pipelineHealth.summary.avgFirstAudioMs !== null ? `${pipelineHealth.summary.avgFirstAudioMs}ms` : '—'}
+                    </p>
+                  </div>
+                  <div className="border border-slate-800/80 p-2">
+                    <span className="text-slate-500">AVG AI COMPLETE</span>
+                    <p className="text-white text-[14px] font-display mt-0.5">
+                      {pipelineHealth.summary.avgAiCompleteMs !== null ? `${pipelineHealth.summary.avgAiCompleteMs}ms` : '—'}
+                    </p>
+                  </div>
+                  <div className="border border-slate-800/80 p-2">
+                    <span className="text-slate-500">AVG INTERRUPT</span>
+                    <p className="text-white text-[14px] font-display mt-0.5">
+                      {pipelineHealth.summary.avgInterruptMs !== null ? `${pipelineHealth.summary.avgInterruptMs}ms` : '—'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                  <span>Turns: {pipelineHealth.summary.totalTurns}</span>
+                  <span>Model fallback: {pipelineHealth.summary.modelFallbackRatePct}%</span>
+                  <span>TTS fails: {pipelineHealth.summary.ttsFailureCount}</span>
+                  <span>Search fallback: {pipelineHealth.summary.searchFallbackCount}</span>
+                </div>
+
+                <div className="space-y-1.5">
+                  {pipelineHealth.providers.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between gap-2 border border-slate-800/70 px-2.5 py-1.5 font-mono text-[10px]"
+                    >
+                      <div className="min-w-0">
+                        <span className="text-slate-200 truncate block">{p.label}</span>
+                        <span className="text-slate-500 uppercase">
+                          {p.role}
+                          {p.avgLatencyMs !== null ? ` · ${p.avgLatencyMs}ms` : ''}
+                          {p.state === 'open' && p.cooldownReason ? ` · ${p.cooldownReason}` : ''}
+                          {p.state === 'open' && p.lastStatusCode ? ` (${p.lastStatusCode})` : ''}
+                        </span>
+                      </div>
+                      <span
+                        className={`uppercase shrink-0 ${
+                          p.state === 'closed'
+                            ? 'text-emerald-300'
+                            : p.state === 'half-open'
+                            ? 'text-amber-300'
+                            : 'text-[#ff6b93]'
+                        }`}
+                      >
+                        {p.state === 'open'
+                          ? `open (${Math.max(1, Math.ceil((p.cooldownUntil - Date.now()) / 1000))}s)`
+                          : p.state}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Authenticated Session Control */}
             {props.authSession && (

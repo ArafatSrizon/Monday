@@ -207,6 +207,79 @@ export interface VoiceSettings {
   listeningMode: ListeningMode;
   preferredMicId: string;
   preferredSpeakerId: string;
+  localTtsFallback?: boolean;
+  endpointSilenceMs?: number; // 500 to 2200ms VAD silence endpoint
+  ttsFirstChunkTimeoutMs?: number; // 1000 to 8000ms cloud TTS first-chunk timeout before local fallback
+}
+
+export type CircuitState = 'closed' | 'open' | 'half-open';
+export type CooldownReason = 'daily-quota' | 'rate-limit' | 'overload' | 'timeout' | 'error';
+
+export interface ProviderHealthState {
+  id: string;
+  label: string;
+  role: 'primary' | 'secondary' | 'search' | 'tts' | 'tts-secondary';
+  state: CircuitState;
+  consecutiveFailures: number;
+  cooldownUntil: number; // unix ms, 0 if none
+  cooldownReason?: CooldownReason | null;
+  lastStatusCode?: number | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastSuccessAt: string | null;
+  totalRequests: number;
+  totalFailures: number;
+  fallbackCount: number;
+  avgLatencyMs: number | null;
+}
+
+export interface PipelineMetricSample {
+  id: string;
+  turnId: string;
+  timestamp: string;
+  source: string;
+  model: string;
+  fallbackUsed: boolean;
+  searchAttempted: boolean;
+  searchFallbackUsed: boolean;
+  searchSkippedReason?: string;
+  ttsProvider: string;
+  ttsFallbackUsed: boolean;
+  sttMs: number | null;
+  firstTokenMs: number | null;
+  aiCompleteMs: number | null;
+  firstAudioMs: number | null;
+  totalMs: number | null;
+  interruptMs: number | null;
+  sentenceCount: number;
+  ttsFailures: number;
+  contextChars: number;
+  memoriesInjected: number;
+  cancelled: boolean;
+}
+
+export interface PipelineHealthSummary {
+  totalTurns: number;
+  avgSttMs: number | null;
+  avgFirstTokenMs: number | null;
+  avgAiCompleteMs: number | null;
+  avgFirstAudioMs: number | null;
+  avgTotalMs: number | null;
+  avgInterruptMs: number | null;
+  modelFallbackCount: number;
+  modelFallbackRatePct: number;
+  ttsFailureCount: number;
+  ttsFallbackCount: number;
+  searchFallbackCount: number;
+}
+
+export interface PipelineHealthSnapshot {
+  updatedAt: string;
+  primaryModel: string;
+  secondaryModel: string;
+  providers: ProviderHealthState[];
+  summary: PipelineHealthSummary;
+  recentSamples: PipelineMetricSample[];
 }
 
 export interface AudioMetrics {

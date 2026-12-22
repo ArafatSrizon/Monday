@@ -70,8 +70,43 @@ import { generateSafeTransferPackage } from './server/transferPackage.js';
 import {
   GeminiTtsProvider,
   MONDAY_VOICE_IDENTITY,
+  buildVoiceSynthesisPlan,
   synthesizeWithProvider,
 } from './server/voiceEngine.js';
+import {
+  PRIMARY_TEXT_MODEL,
+  PRIMARY_TTS_MODEL,
+  SEARCH_PROVIDER_ID,
+  SECONDARY_TEXT_MODEL,
+  SECONDARY_TTS_MODEL,
+  TEXT_MODEL_ORDER,
+  TTS_PROVIDER_ID,
+  canAttemptProvider,
+  classifyFailure,
+  extractHttpStatus,
+  getOrderedTextModels,
+  getOrderedTtsModels,
+  getPipelineHealthSnapshot,
+  incrementProviderFallback,
+  isAbortError,
+  isQuotaOrOverloadError,
+  isTimeoutError,
+  patchClientTiming,
+  recordPipelineSample,
+  recordProviderFailure,
+  recordProviderSuccess,
+  releaseHalfOpen,
+  resetAllCircuitBreakers,
+  type TextModelId,
+  type TtsModelId,
+} from './server/modelHealth.js';
+import {
+  buildOptimizedContextPrompt,
+  evaluateWebSearchNeed,
+  selectRelevantMemories,
+  shouldPreferSecondaryModel,
+} from './server/contextOptimizer.js';
+import { drainCompleteSentences } from './shared/sentenceSplit.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const STATE_FILE = path.join(DATA_DIR, 'monday-state.json');
@@ -93,43 +128,68 @@ interface AuthedRequest extends Request {
   authSession?: StoredSessionRecord;
 }
 
-// Shared Gemini client for text, reasoning, and Google Search grounding.
+// Shared Gemini client for text, reasoning, and Google Search grounding (zero hidden SDK retries).
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+    retryOptions: { attempts: 1 },
+  },
 });
 
-// Dedicated v1beta client for Gemini TTS (gemini-3.8-flash-lite-tts).
+// Dedicated v1beta client for Gemini TTS (zero hidden SDK retries so 429/503/timeout surface immediately).
 const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+    retryOptions: { attempts: 1 },
+  },
 });
 
-// Replaceable TTS provider (swap or chain with local Piper/Kokoro/Windows SAPI sidecar in desktop builds).
-const ttsProvider = new GeminiTtsProvider(audioAi);
+// Primary + secondary cloud TTS providers with browser speechSynthesis as final fallback.
+const ttsProviders: Record<TtsModelId, GeminiTtsProvider> = {
+  [PRIMARY_TTS_MODEL]: new GeminiTtsProvider(audioAi, PRIMARY_TTS_MODEL),
+  [SECONDARY_TTS_MODEL]: new GeminiTtsProvider(audioAi, SECONDARY_TTS_MODEL),
+};
 
-// Free-tier resilient text model chain with in-memory cooldown so daily 429 limits don't stall voice turns.
-const TEXT_MODEL_CHAIN = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
-type TextModelId = (typeof TEXT_MODEL_CHAIN)[number];
-const modelCooldownUntil: Partial<Record<TextModelId, number>> = {};
-
-function isQuotaOrOverloadError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|503)\b|quota|rate limit|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(msg);
-}
-
-function recordModelCooldown(model: TextModelId, err: unknown): void {
-  const msg = err instanceof Error ? err.message : String(err);
-  const isDailyLimit = /per day|daily|limit:\s*20|retry in \d+h/i.test(msg);
-  const durationMs = isDailyLimit ? 30 * 60 * 1000 : 2 * 60 * 1000;
-  modelCooldownUntil[model] = Date.now() + durationMs;
-}
+// Primary/secondary text model routing backed by persistent circuit breakers (data/monday-health.json).
+const AI_REQUEST_TIMEOUT_MS = 18_000;
+const TTS_REQUEST_TIMEOUT_MS = 6_500;
 
 type NonStreamInteraction = Extract<
   Awaited<ReturnType<typeof ai.interactions.create>>,
   { output_text?: string; steps?: unknown[] }
 >;
+
+function linkAbortController(parentSignal?: AbortSignal, timeoutMs = AI_REQUEST_TIMEOUT_MS): {
+  controller: AbortController;
+  cleanup: () => void;
+  timedOut: () => boolean;
+} {
+  const controller = new AbortController();
+  let isTimedOut = false;
+  const timer = setTimeout(() => {
+    isTimedOut = true;
+    controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    controller,
+    timedOut: () => isTimedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
 
 async function createTextInteractionWithFallback(params: {
   input: string;
@@ -141,15 +201,35 @@ async function createTextInteractionWithFallback(params: {
     schema: Record<string, unknown>;
   };
   heliumThinkingLevel?: 'minimal' | 'low' | 'medium';
-}): Promise<{ interaction: NonStreamInteraction; model: TextModelId }> {
-  const now = Date.now();
-  const ordered = [
-    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) <= now),
-    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil[m] || 0) > now),
-  ];
+  preferSecondary?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ interaction: NonStreamInteraction; model: TextModelId; fallbackUsed: boolean }> {
+  const usingSearch = Boolean(params.tools?.some((t) => t.type === 'google_search'));
+  if (usingSearch) {
+    const searchGate = canAttemptProvider(SEARCH_PROVIDER_ID);
+    if (!searchGate.allowed) {
+      throw new Error(`Google Search grounding circuit open (retry in ${searchGate.retryInSec}s).`);
+    }
+  }
+
+  const ordered = getOrderedTextModels(Boolean(params.preferSecondary));
+  if (ordered.length === 0) {
+    throw new Error('All Gemini text models are currently in cooldown after quota/load limits.');
+  }
 
   let lastErr: unknown = new Error('No Gemini text model available.');
+  let triedCount = 0;
+
   for (const model of ordered) {
+    if (params.signal?.aborted) {
+      throw params.signal.reason || new Error('Request aborted.');
+    }
+    const gate = canAttemptProvider(model);
+    if (!gate.allowed) continue;
+
+    triedCount += 1;
+    const t0 = Date.now();
+    const { controller, cleanup, timedOut } = linkAbortController(params.signal, AI_REQUEST_TIMEOUT_MS);
     try {
       const reqPayload: Record<string, unknown> = {
         model,
@@ -166,27 +246,115 @@ async function createTextInteractionWithFallback(params: {
       if (params.response_format) {
         reqPayload.response_format = params.response_format;
       }
-      // gemini-3.5-flash-lite defaults to minimal thinking; keep explicit thinking_level scoped to gemini-helium.
-      if (model === 'gemini-helium' && params.heliumThinkingLevel) {
+      if (model === SECONDARY_TEXT_MODEL && params.heliumThinkingLevel) {
         reqPayload.generation_config = { thinking_level: params.heliumThinkingLevel };
       }
 
       const interaction = (await ai.interactions.create(
-        reqPayload as Parameters<typeof ai.interactions.create>[0]
+        reqPayload as Parameters<typeof ai.interactions.create>[0],
+        { signal: controller.signal, maxRetries: 0 }
       )) as NonStreamInteraction;
-      return { interaction, model };
+      const elapsed = Date.now() - t0;
+      recordProviderSuccess(model, elapsed);
+      if (usingSearch) recordProviderSuccess(SEARCH_PROVIDER_ID, elapsed);
+      return {
+        interaction,
+        model,
+        fallbackUsed: triedCount > 1 || (model !== ordered[0]),
+      };
     } catch (err) {
-      lastErr = err;
-      if (isQuotaOrOverloadError(err)) {
-        recordModelCooldown(model, err);
-        const shortMsg = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
-        console.warn(`[MONDAY AI] Model ${model} hit quota/load limit (${shortMsg}); trying fallback.`);
+      const effectiveErr = timedOut()
+        ? new Error(`Upstream request timed out after ${AI_REQUEST_TIMEOUT_MS}ms`)
+        : err;
+      lastErr = effectiveErr;
+      if (params.signal?.aborted || (!timedOut() && isAbortError(effectiveErr))) {
+        releaseHalfOpen(model);
+        if (usingSearch) releaseHalfOpen(SEARCH_PROVIDER_ID);
+        throw effectiveErr;
+      }
+      if (usingSearch && isQuotaOrOverloadError(effectiveErr)) {
+        // Record search failure without unnecessarily blaming the text model for search grounding quota.
+        recordProviderFailure(SEARCH_PROVIDER_ID, effectiveErr, { isFallbackTrigger: true });
+        releaseHalfOpen(model);
+        throw effectiveErr;
+      }
+      const isQuota = isQuotaOrOverloadError(effectiveErr);
+      const recorded = recordProviderFailure(model, effectiveErr, {
+        isFallbackTrigger: isQuota && ordered.length > triedCount,
+        clientAborted: Boolean(params.signal?.aborted),
+      });
+      if (isQuota) {
+        incrementProviderFallback(model);
+        const shortMsg = effectiveErr instanceof Error ? effectiveErr.message.slice(0, 120) : String(effectiveErr).slice(0, 120);
+        console.warn(`[MONDAY AI] Model ${model} hit ${recorded.reason} (${shortMsg}); trying fallback.`);
         continue;
       }
-      throw err;
+      // On timeout, only fall back once circuit opens (avoid unnecessary model switching on single spike).
+      if (recorded.reason === 'timeout' && recorded.openedCircuit && ordered.length > triedCount) {
+        incrementProviderFallback(model);
+        console.warn(`[MONDAY AI] Model ${model} circuit opened after timeouts; trying fallback.`);
+        continue;
+      }
+      throw effectiveErr;
+    } finally {
+      cleanup();
     }
   }
   throw lastErr;
+}
+
+function extractSourcesFromSteps(steps: unknown[] | undefined): SourceCitation[] {
+  const sources: SourceCitation[] = [];
+  for (const rawStep of steps ?? []) {
+    const step = rawStep as {
+      type?: string;
+      content?: Array<{
+        type?: string;
+        annotations?: Array<{ type?: string; url?: string; title?: string }>;
+      }>;
+    };
+    if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') {
+          for (const ann of block.annotations ?? []) {
+            if (ann?.type === 'url_citation' && ann.url) {
+              const safe = safeHttpUrl(ann.url);
+              if (safe && !sources.some((s) => s.url === safe)) {
+                sources.push({ url: safe, title: ann.title || safe });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+function maybeRecordRememberedFact(rawMessage: string, source: string): void {
+  const rememberMatch = /\bremember\s+that\s+(.{6,200})/i.exec(rawMessage);
+  if (!rememberMatch) return;
+  const fact = rememberMatch[1].replace(/[.!?]+$/, '').trim();
+  const duplicate = db.memories.some(
+    (m) => !m.archived && m.value.toLowerCase() === fact.toLowerCase()
+  );
+  if (!duplicate) {
+    const now = new Date().toISOString();
+    db.memories.unshift({
+      id: `mem_${crypto.randomBytes(5).toString('hex')}`,
+      key: `User note (${new Date().toLocaleDateString()})`,
+      value: fact,
+      category: 'fact',
+      createdAt: now,
+      updatedAt: now,
+      source: `chat:${source}`,
+      epistemicStatus: 'user-reported',
+      confirmed: false,
+      archived: false,
+    });
+    saveState();
+    broadcast({ type: 'memory:updated', payload: db.memories });
+  }
 }
 
 interface PersistedData {
@@ -365,6 +533,20 @@ function loadState(): PersistedData {
             ...base.config.voiceSettings!,
             ...(parsed.config?.voiceSettings || {}),
             gender: savedGender,
+            localTtsFallback:
+              typeof parsed.config?.voiceSettings?.localTtsFallback === 'boolean'
+                ? parsed.config.voiceSettings.localTtsFallback
+                : true,
+            endpointSilenceMs:
+              typeof parsed.config?.voiceSettings?.endpointSilenceMs === 'number' &&
+              Number.isFinite(parsed.config.voiceSettings.endpointSilenceMs)
+                ? Math.max(500, Math.min(2200, Math.round(parsed.config.voiceSettings.endpointSilenceMs)))
+                : 900,
+            ttsFirstChunkTimeoutMs:
+              typeof parsed.config?.voiceSettings?.ttsFirstChunkTimeoutMs === 'number' &&
+              Number.isFinite(parsed.config.voiceSettings.ttsFirstChunkTimeoutMs)
+                ? Math.max(1000, Math.min(8000, Math.round(parsed.config.voiceSettings.ttsFirstChunkTimeoutMs)))
+                : 3000,
           },
         },
         messages: Array.isArray(parsed.messages) ? parsed.messages : base.messages,
@@ -574,8 +756,8 @@ app.use((req, res, next) => {
 // Rate Limiters (zero-cost in-memory sliding window)
 const loginLimiter = new RateLimiter(5, 15 * 60 * 1000);
 const pairRedeemLimiter = new RateLimiter(5, 10 * 60 * 1000);
-const chatLimiter = new RateLimiter(30, 60 * 1000);
-const ttsLimiter = new RateLimiter(30, 60 * 1000);
+const chatLimiter = new RateLimiter(40, 60 * 1000);
+const ttsLimiter = new RateLimiter(100, 60 * 1000);
 const researchLimiter = new RateLimiter(6, 10 * 60 * 1000);
 
 function getClientIp(req: Request): string {
@@ -821,14 +1003,14 @@ setInterval(() => {
   }
 }, 5000);
 
-function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[]): string {
+function buildMondaySystemInstruction(ownerName: string, memories: MemoryItem[], compactVoice = false): string {
   const activeMemories = memories
     .filter((m) => !m.archived)
-    .slice(0, 18)
+    .slice(0, compactVoice ? 8 : 12)
     .map((m) => {
       const status = m.epistemicStatus || 'unverified';
       const conf = typeof m.confidence === 'number' ? `, conf=${m.confidence.toFixed(2)}` : '';
-      const confFlag = m.confirmed ? ', owner-confirmed' : '';
+      const confFlag = m.confirmed ? ', confirmed' : '';
       return `- ${m.key} (${m.category}, ${status}${conf}${confFlag}): ${m.value}`;
     })
     .join('\n');
@@ -1074,6 +1256,16 @@ app.post('/api/config', requireOwner, (req: AuthedRequest, res) => {
         typeof patch.preferredSpeakerId === 'string'
           ? patch.preferredSpeakerId.slice(0, 128)
           : cur.preferredSpeakerId,
+      localTtsFallback:
+        typeof patch.localTtsFallback === 'boolean' ? patch.localTtsFallback : cur.localTtsFallback ?? true,
+      endpointSilenceMs:
+        typeof patch.endpointSilenceMs === 'number' && Number.isFinite(patch.endpointSilenceMs)
+          ? Math.max(500, Math.min(2200, Math.round(patch.endpointSilenceMs)))
+          : cur.endpointSilenceMs ?? 900,
+      ttsFirstChunkTimeoutMs:
+        typeof patch.ttsFirstChunkTimeoutMs === 'number' && Number.isFinite(patch.ttsFirstChunkTimeoutMs)
+          ? Math.max(1000, Math.min(8000, Math.round(patch.ttsFirstChunkTimeoutMs)))
+          : cur.ttsFirstChunkTimeoutMs ?? 3000,
     };
   }
 
@@ -2003,109 +2195,109 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
       return;
     }
 
-    const recentHistory = db.messages
-      .slice(-14)
-      .map((m) => `${m.role === 'user' ? db.config.ownerName : 'MONDAY'}: ${m.content}`)
-      .join('\n');
+    const relevantMemories = selectRelevantMemories(db.memories, rawMessage, voiceHint ? 6 : 8);
     const telemetry = getTelemetry();
-    const contextPrompt = `Recent conversation:\n${recentHistory}\n\nLive host snapshot (Level 0 observe): CPU ${telemetry.cpuLoadPct}% (${telemetry.cpuCores} cores), RAM ${telemetry.memUsedGB}/${telemetry.memTotalGB} GB (${telemetry.memPct}%), Uptime ${Math.round(telemetry.uptimeSeconds / 60)}m, Authorized files: ${telemetry.workspaceFiles}, Internet permission: ${db.permissions.internetAccessEnabled ? 'enabled' : 'disabled'}, Computer control: ${db.permissions.computerControlEnabled ? 'enabled' : 'disabled'}.\n\nRespond to the owner's latest message directly as MONDAY.`;
+    const ctx = buildOptimizedContextPrompt({
+      messages: db.messages,
+      ownerName: db.config.ownerName,
+      latestMessage: rawMessage,
+      isVoice: voiceHint,
+      telemetry,
+      permissions: db.permissions,
+    });
+    const systemInstruction = buildMondaySystemInstruction(db.config.ownerName, relevantMemories, voiceHint);
 
-    const needsLiveSearch =
-      db.permissions.internetAccessEnabled &&
-      /\b(latest|today|tonight|yesterday|current|currently|news|weather|forecast|price|stock|score|who won|breaking|search for|look up|release date|right now|this week|this month|202[5-9])\b/i.test(
-        rawMessage
-      );
+    const searchDecision = evaluateWebSearchNeed(rawMessage, db.permissions.internetAccessEnabled);
+    const searchGate = searchDecision.needed
+      ? canAttemptProvider(SEARCH_PROVIDER_ID)
+      : { allowed: false, state: 'closed' as const, retryInSec: 0 };
+    const shouldAttemptSearch = searchDecision.needed && searchGate.allowed;
+    const preferSecondary = shouldPreferSecondaryModel(rawMessage, voiceHint);
+    const turnId = typeof req.body?.turnId === 'string' && req.body.turnId
+      ? req.body.turnId.slice(0, 64)
+      : `turn_${crypto.randomBytes(5).toString('hex')}`;
 
     const tStart = Date.now();
-    console.log(`[MONDAY Chat] source=${source} liveSearch=${needsLiveSearch} msg="${rawMessage.slice(0, 80)}"`);
+    console.log(
+      `[MONDAY Chat] turn=${turnId} source=${source} search=${shouldAttemptSearch} (${searchDecision.reason}${searchDecision.needed && !searchGate.allowed ? ', circuit-open' : ''}) ctxChars=${ctx.contextChars} mems=${relevantMemories.length}`
+    );
 
     let interaction;
-    let usedModel: TextModelId = 'gemini-helium';
+    let usedModel: TextModelId = PRIMARY_TEXT_MODEL;
+    let fallbackUsed = false;
     let searchFallbackUsed = false;
+    let searchAttempted = false;
 
-    if (needsLiveSearch) {
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort(new Error('Client disconnected'));
+    });
+
+    if (shouldAttemptSearch) {
+      searchAttempted = true;
       try {
         const resSearch = await createTextInteractionWithFallback({
-          input: contextPrompt,
-          system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-          heliumThinkingLevel: 'low',
+          input: ctx.prompt,
+          system_instruction: systemInstruction,
+          heliumThinkingLevel: 'minimal',
+          preferSecondary,
           tools: [{ type: 'google_search' }],
+          signal: clientAbort.signal,
         });
         interaction = resSearch.interaction;
         usedModel = resSearch.model;
+        fallbackUsed = resSearch.fallbackUsed;
       } catch (searchErr) {
+        if (isAbortError(searchErr) && clientAbort.signal.aborted) {
+          return;
+        }
         const errMsg = searchErr instanceof Error ? searchErr.message : String(searchErr);
-        console.warn(`[MONDAY Chat] google_search failed (${errMsg.slice(0, 120)}), retrying without grounding`);
-        if (isQuotaOrOverloadError(searchErr)) {
+        console.warn(`[MONDAY Chat] google_search skipped/failed (${errMsg.slice(0, 120)}), replying without search.`);
+        if (isQuotaOrOverloadError(searchErr) || /circuit open/i.test(errMsg)) {
           searchFallbackUsed = true;
           const resDirect = await createTextInteractionWithFallback({
-            input: `${contextPrompt}\n\nNote: Live web search quota is temporarily unavailable on this API key. Answer directly using your built-in knowledge, and briefly mention if current live data couldn't be looked up.`,
-            system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-            heliumThinkingLevel: 'low',
+            input: `${ctx.prompt}\n\nNote: Live web search is temporarily unavailable. Answer directly using your built-in knowledge, and briefly note that live web data could not be checked right now.`,
+            system_instruction: systemInstruction,
+            heliumThinkingLevel: 'minimal',
+            preferSecondary,
+            signal: clientAbort.signal,
           });
           interaction = resDirect.interaction;
           usedModel = resDirect.model;
+          fallbackUsed = resDirect.fallbackUsed;
         } else {
           throw searchErr;
         }
       }
     } else {
+      const searchNote =
+        searchDecision.needed && !searchGate.allowed
+          ? `\n\nNote: Live web search quota is cooling down (retry in ~${searchGate.retryInSec}s). Answer concisely from built-in knowledge and mention live lookup is temporarily paused.`
+          : '';
+      if (searchDecision.needed && !searchGate.allowed) {
+        searchFallbackUsed = true;
+      }
       const resDirect = await createTextInteractionWithFallback({
-        input: contextPrompt,
-        system_instruction: buildMondaySystemInstruction(db.config.ownerName, db.memories),
-        heliumThinkingLevel: 'low',
+        input: `${ctx.prompt}${searchNote}`,
+        system_instruction: systemInstruction,
+        heliumThinkingLevel: 'minimal',
+        preferSecondary,
+        signal: clientAbort.signal,
       });
       interaction = resDirect.interaction;
       usedModel = resDirect.model;
+      fallbackUsed = resDirect.fallbackUsed;
     }
 
+    const aiCompleteMs = Date.now() - tStart;
     const text =
       interaction.output_text?.trim() || "I heard you, though the response came back empty. Say that again?";
-    console.log(`[MONDAY Chat] replied via ${usedModel} in ${Date.now() - tStart}ms (${text.length} chars, fallback=${searchFallbackUsed})`);
+    console.log(
+      `[MONDAY Chat] turn=${turnId} model=${usedModel} complete=${aiCompleteMs}ms fallback=${fallbackUsed} searchFallback=${searchFallbackUsed} chars=${text.length}`
+    );
 
-    const sources: SourceCitation[] = [];
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (ann.type === 'url_citation' && ann.url) {
-                const safe = safeHttpUrl(ann.url);
-                if (safe && !sources.some((s) => s.url === safe)) {
-                  sources.push({ url: safe, title: ann.title || safe });
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Only stage explicit "remember that ..." requests as unconfirmed, user-reported memories (no fabricated confidence).
-    const rememberMatch = /\bremember\s+that\s+(.{6,200})/i.exec(rawMessage);
-    if (rememberMatch) {
-      const fact = rememberMatch[1].replace(/[.!?]+$/, '').trim();
-      const duplicate = db.memories.some(
-        (m) => !m.archived && m.value.toLowerCase() === fact.toLowerCase()
-      );
-      if (!duplicate) {
-        const now = new Date().toISOString();
-        db.memories.unshift({
-          id: `mem_${crypto.randomBytes(5).toString('hex')}`,
-          key: `User note (${new Date().toLocaleDateString()})`,
-          value: fact,
-          category: 'fact',
-          createdAt: now,
-          updatedAt: now,
-          source: `chat:${source}`,
-          epistemicStatus: 'user-reported',
-          confirmed: false,
-          archived: false,
-        });
-        saveState();
-        broadcast({ type: 'memory:updated', payload: db.memories });
-      }
-    }
+    const sources = extractSourcesFromSteps(interaction.steps);
+    maybeRecordRememberedFact(rawMessage, source);
 
     const reply = appendMessage({
       role: 'assistant',
@@ -2115,6 +2307,29 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
       sources: sources.length > 0 ? sources.slice(0, 6) : undefined,
     });
 
+    recordPipelineSample({
+      turnId,
+      source,
+      model: usedModel,
+      fallbackUsed,
+      searchAttempted,
+      searchFallbackUsed,
+      searchSkippedReason: !shouldAttemptSearch ? (searchDecision.needed ? 'search-circuit-open' : searchDecision.reason) : undefined,
+      ttsProvider: 'none',
+      ttsFallbackUsed: false,
+      sttMs: null,
+      firstTokenMs: aiCompleteMs,
+      aiCompleteMs,
+      firstAudioMs: null,
+      totalMs: null,
+      interruptMs: null,
+      sentenceCount: 0,
+      ttsFailures: 0,
+      contextChars: ctx.contextChars,
+      memoriesInjected: relevantMemories.length,
+      cancelled: false,
+    });
+
     appendLog({
       action: 'Responded to owner query',
       target: usedModel,
@@ -2122,28 +2337,561 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res) => {
       approvalStatus: 'auto',
       result:
         sources.length > 0
-          ? `Replied via ${usedModel} with ${sources.length} grounded web sources.`
+          ? `Replied via ${usedModel} (${aiCompleteMs}ms) with ${sources.length} grounded web sources.`
           : searchFallbackUsed
-          ? `Live web search hit quota; replied directly via ${usedModel}.`
-          : `Replied via ${usedModel} with host context.`,
+          ? `Live web search unavailable; replied via ${usedModel} (${aiCompleteMs}ms).`
+          : `Replied via ${usedModel} (${aiCompleteMs}ms).`,
       source,
     });
 
-    res.json({ userMsg, reply, searchFallbackUsed, model: usedModel });
+    res.json({ userMsg, reply, searchFallbackUsed, model: usedModel, fallbackUsed, turnId, timings: { aiCompleteMs } });
   } catch (err) {
+    if (isAbortError(err) && !isTimeoutError(err) && res.headersSent) return;
     const message = err instanceof Error ? err.message : 'AI orchestration error';
-    const isQuota = isQuotaOrOverloadError(err);
-    console.error(`[MONDAY Chat] ERROR:`, message);
+    const info = classifyFailure(err);
+    const httpStatus =
+      info.reason === 'timeout'
+        ? 504
+        : info.reason === 'daily-quota' || info.reason === 'rate-limit'
+        ? 429
+        : info.reason === 'overload'
+        ? 503
+        : extractHttpStatus(err) || 502;
+    console.error(`[MONDAY Chat] ERROR status=${httpStatus} reason=${info.reason}:`, message);
     appendLog({
       action: 'AI request error',
-      target: TEXT_MODEL_CHAIN.join('/'),
+      target: TEXT_MODEL_ORDER.join('/'),
       level: 0,
       approvalStatus: 'auto',
-      result: 'Failed to complete interaction.',
+      result: `Failed to complete interaction (${info.reason}).`,
       error: message,
       source,
     });
-    res.status(isQuota ? 429 : 502).json({ error: message });
+    res.status(httpStatus).json({ error: message, cooldownReason: info.reason });
+  }
+});
+
+// Low-latency SSE Streaming Chat Endpoint (streams text deltas + sentence boundaries immediately)
+app.post('/api/chat/stream', requireAuth, async (req: AuthedRequest, res) => {
+  const ip = getClientIp(req);
+  const limit = chatLimiter.allow(`chat:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Rate limit reached. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
+  const rawMessage = String(req.body?.message || '').trim().slice(0, 4000);
+  const voiceHint = Boolean(req.body?.voice === true);
+  const reqTurnId = typeof req.body?.turnId === 'string' && req.body.turnId
+    ? req.body.turnId.slice(0, 64)
+    : `turn_${crypto.randomBytes(5).toString('hex')}`;
+  const session = req.authSession!;
+  const source = deriveSource(session, voiceHint);
+  const replySource = session.role === 'device' ? 'android' : 'desktop';
+
+  if (!rawMessage) {
+    res.status(400).json({ error: 'Message cannot be empty.' });
+    return;
+  }
+
+  // Configure SSE headers
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let streamClosed = false;
+  const writeEvent = (event: string, data: unknown) => {
+    if (streamClosed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      streamClosed = true;
+      clientAbort.abort(new Error('Client disconnected'));
+    }
+  });
+
+  const userMsg = appendMessage({
+    role: 'user',
+    content: rawMessage,
+    source,
+  });
+
+  const emitInstantReply = (
+    content: string,
+    permissionLevel: 0 | 2 | 3,
+    extra?: Record<string, unknown>,
+    reportId?: string
+  ) => {
+    const reply = appendMessage({
+      role: 'assistant',
+      content,
+      source: replySource,
+      permissionLevel,
+      reportId,
+    });
+    writeEvent('meta', { turnId: reqTurnId, userMsg, model: 'local-policy', searchAttempted: false, searchFallbackUsed: false });
+    writeEvent('delta', { text: content });
+    writeEvent('sentence', { index: 0, text: content });
+    writeEvent('done', { turnId: reqTurnId, userMsg, reply, model: 'local-policy', fallbackUsed: false, searchFallbackUsed: false, timings: { firstTokenMs: 1, aiCompleteMs: 1 }, ...(extra || {}) });
+    res.end();
+  };
+
+  if (db.emergencyStopped) {
+    emitInstantReply(
+      `Emergency stop is engaged, ${db.config.ownerName}. I've logged your message, and all automation remains paused until you resume the system.`,
+      0,
+      { halted: true }
+    );
+    return;
+  }
+
+  const l3 = checkLevel3Violation(rawMessage);
+  if (l3.blocked) {
+    appendLog({
+      action: 'Blocked Level 3 request in chat',
+      target: rawMessage.slice(0, 80),
+      level: 3,
+      approvalStatus: 'blocked',
+      result: l3.reason || 'Permanent safety boundary enforced.',
+      source,
+    });
+    emitInstantReply(
+      `Can't do that, ${db.config.ownerName}. ${l3.reason} That boundary is hard-locked and can't be overridden in conversation.`,
+      3,
+      { blocked: true }
+    );
+    return;
+  }
+
+  const deleteMatch = /\b(delete|remove|erase)\s+(?:the\s+)?(?:file|note)\s+([a-zA-Z0-9._/-]+)/i.exec(rawMessage);
+  if (deleteMatch) {
+    const targetName = deleteMatch[2];
+    const rel = targetName.includes('/') ? targetName : `notes/${targetName}`;
+    const approval = createApproval({
+      action: `Delete file "${targetName}"`,
+      target: rel,
+      consequences: 'Removes the file after archiving a backup copy. Voice alone cannot confirm this.',
+      requiresAdmin: false,
+      initiatedBy: source,
+      requestedByDeviceId: session.deviceId || undefined,
+      kind: 'file_delete',
+      payload: { relativePath: rel },
+    });
+    emitInstantReply(
+      `Deleting ${rel} is a Level 2 action, ${db.config.ownerName}. I've staged an approval card for you — confirm it explicitly in the interface if you want me to proceed.`,
+      2,
+      { approval }
+    );
+    return;
+  }
+
+  const researchMatch = /\b(research|build a report|make a report|another report|investigate|briefing on|report on)\b/i.test(rawMessage);
+  if (researchMatch && rawMessage.length > 10 && req.body?.skipAutoResearch !== true) {
+    const isPresentationCmd = /\b(present|put it on screen|show the report|walk me through)\b/i.test(rawMessage);
+    if (isPresentationCmd && db.reports.length > 0) {
+      const r = db.reports[0];
+      db.activeReportId = r.id;
+      saveState();
+      broadcast({ type: 'report:active', payload: db.activeReportId });
+      emitInstantReply(
+        `Right. Waking the screen — ${r.headline} is up. ${r.blocks.length} blocks on the board and ${r.sources.length} sources behind it.`,
+        0,
+        { presentReportId: r.id },
+        r.id
+      );
+      return;
+    }
+  }
+
+  if (/\b(present|put it on screen|show the report|open report|walk me through)\b/i.test(rawMessage) && db.reports.length > 0) {
+    const targetReport = db.reports[0];
+    db.activeReportId = targetReport.id;
+    saveState();
+    broadcast({ type: 'report:active', payload: db.activeReportId });
+    emitInstantReply(
+      `Waking the screen. ${targetReport.headline} is live — ${targetReport.blocks.length} blocks on the HUD and ${targetReport.sources.length} verified references behind it.`,
+      0,
+      { presentReportId: targetReport.id },
+      targetReport.id
+    );
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    writeEvent('error', { error: 'GEMINI_API_KEY is not configured on the host. Add it in Settings > Secrets.' });
+    res.end();
+    return;
+  }
+
+  const relevantMemories = selectRelevantMemories(db.memories, rawMessage, voiceHint ? 6 : 8);
+  const telemetry = getTelemetry();
+  const ctx = buildOptimizedContextPrompt({
+    messages: db.messages,
+    ownerName: db.config.ownerName,
+    latestMessage: rawMessage,
+    isVoice: voiceHint,
+    telemetry,
+    permissions: db.permissions,
+  });
+  const systemInstruction = buildMondaySystemInstruction(db.config.ownerName, relevantMemories, voiceHint);
+
+  const searchDecision = evaluateWebSearchNeed(rawMessage, db.permissions.internetAccessEnabled);
+  const searchGate = searchDecision.needed
+    ? canAttemptProvider(SEARCH_PROVIDER_ID)
+    : { allowed: false, state: 'closed' as const, retryInSec: 0 };
+  const preferSecondary = shouldPreferSecondaryModel(rawMessage, voiceHint);
+  let searchAttempted = false;
+  let searchFallbackUsed = false;
+
+  const tStart = Date.now();
+  let firstTokenMs: number | null = null;
+  let usedModel: TextModelId = PRIMARY_TEXT_MODEL;
+  let fallbackUsed = false;
+  let fullText = '';
+  let sentenceBuf = '';
+  let sentenceIdx = 0;
+  const collectedSources: SourceCitation[] = [];
+
+  const runStreamAttempt = async (model: TextModelId, withSearch: boolean): Promise<boolean> => {
+    const { controller, cleanup, timedOut } = linkAbortController(clientAbort.signal, AI_REQUEST_TIMEOUT_MS);
+    let emittedAny = false;
+    try {
+      const payload: Record<string, unknown> = {
+        model,
+        input: withSearch
+          ? ctx.prompt
+          : `${ctx.prompt}${
+              searchFallbackUsed
+                ? '\n\nNote: Live web search is temporarily unavailable. Answer directly using built-in knowledge and briefly mention that live data could not be checked.'
+                : ''
+            }`,
+        system_instruction: systemInstruction,
+        stream: true,
+        store: false,
+      };
+      if (withSearch) {
+        payload.tools = [{ type: 'google_search' }];
+      }
+      if (model === SECONDARY_TEXT_MODEL) {
+        payload.generation_config = { thinking_level: 'minimal' };
+      }
+
+      const stream = (await ai.interactions.create(
+        payload as Parameters<typeof ai.interactions.create>[0],
+        { signal: controller.signal, maxRetries: 0 }
+      )) as AsyncIterable<{
+        event_type?: string;
+        delta?: { type?: string; text?: string };
+        interaction?: { steps?: unknown[] };
+        step?: { content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> };
+      }>;
+
+      for await (const event of stream) {
+        if (clientAbort.signal.aborted || streamClosed) {
+          return emittedAny;
+        }
+        if (timedOut()) {
+          throw new Error(`Upstream request timed out after ${AI_REQUEST_TIMEOUT_MS}ms`);
+        }
+        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+          if (firstTokenMs === null) {
+            firstTokenMs = Date.now() - tStart;
+            writeEvent('meta', {
+              turnId: reqTurnId,
+              userMsg,
+              model,
+              fallbackUsed,
+              searchAttempted,
+              searchFallbackUsed,
+              firstTokenMs,
+              contextChars: ctx.contextChars,
+              memoriesInjected: relevantMemories.length,
+            });
+          }
+          emittedAny = true;
+          fullText += event.delta.text;
+          sentenceBuf += event.delta.text;
+          writeEvent('delta', { text: event.delta.text });
+
+          const drained = drainCompleteSentences(sentenceBuf, { flush: false, minChars: 16, maxChars: 190 });
+          sentenceBuf = drained.remainder;
+          for (const s of drained.sentences) {
+            writeEvent('sentence', { index: sentenceIdx++, text: s });
+          }
+        } else if (event.event_type === 'step.stop' && event.step?.content) {
+          for (const blk of event.step.content) {
+            if (blk?.type === 'text' && Array.isArray(blk.annotations)) {
+              for (const ann of blk.annotations) {
+                if (ann?.type === 'url_citation' && ann.url) {
+                  const safe = safeHttpUrl(ann.url);
+                  if (safe && !collectedSources.some((x) => x.url === safe)) {
+                    collectedSources.push({ url: safe, title: ann.title || safe });
+                  }
+                }
+              }
+            }
+          }
+        } else if (event.event_type === 'interaction.completed' && event.interaction?.steps) {
+          for (const src of extractSourcesFromSteps(event.interaction.steps)) {
+            if (!collectedSources.some((x) => x.url === src.url)) {
+              collectedSources.push(src);
+            }
+          }
+        }
+      }
+
+      const elapsed = Date.now() - tStart;
+      recordProviderSuccess(model, firstTokenMs ?? elapsed);
+      if (withSearch) recordProviderSuccess(SEARCH_PROVIDER_ID, elapsed);
+      return emittedAny;
+    } finally {
+      cleanup();
+    }
+  };
+
+  try {
+    writeEvent('meta', {
+      turnId: reqTurnId,
+      userMsg,
+      model: PRIMARY_TEXT_MODEL,
+      searchAttempted: searchDecision.needed && searchGate.allowed,
+      searchFallbackUsed: searchDecision.needed && !searchGate.allowed,
+      searchSkippedReason: !searchDecision.needed
+        ? searchDecision.reason
+        : !searchGate.allowed
+        ? 'search-circuit-open'
+        : undefined,
+      contextChars: ctx.contextChars,
+      memoriesInjected: relevantMemories.length,
+    });
+
+    if (searchDecision.needed && !searchGate.allowed) {
+      searchFallbackUsed = true;
+    }
+
+    const orderedModels = getOrderedTextModels(preferSecondary);
+    if (orderedModels.length === 0) {
+      throw new Error('All Gemini text models are temporarily in cooldown after quota/load limits.');
+    }
+
+    let success = false;
+    let lastErr: unknown = new Error('No Gemini text model available.');
+    let attemptIndex = 0;
+
+    for (const model of orderedModels) {
+      if (clientAbort.signal.aborted || streamClosed) break;
+      const gate = canAttemptProvider(model);
+      if (!gate.allowed) continue;
+
+      usedModel = model;
+      fallbackUsed = attemptIndex > 0;
+      attemptIndex += 1;
+
+      const tryWithSearch = searchDecision.needed && searchGate.allowed && !searchFallbackUsed;
+      if (tryWithSearch) searchAttempted = true;
+
+      try {
+        await runStreamAttempt(model, tryWithSearch);
+        success = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (clientAbort.signal.aborted || (!isTimeoutError(err) && isAbortError(err))) {
+          releaseHalfOpen(model);
+          if (tryWithSearch) releaseHalfOpen(SEARCH_PROVIDER_ID);
+          break;
+        }
+        // If text already started streaming, don't duplicate/restart the response mid-sentence
+        if (fullText.length > 0) {
+          recordProviderFailure(model, err, { clientAborted: clientAbort.signal.aborted });
+          break;
+        }
+        if (tryWithSearch && isQuotaOrOverloadError(err)) {
+          recordProviderFailure(SEARCH_PROVIDER_ID, err, { isFallbackTrigger: true });
+          releaseHalfOpen(model);
+          searchFallbackUsed = true;
+          console.warn(`[MONDAY Stream] google_search quota/load hit; retrying ${model} without search.`);
+          try {
+            await runStreamAttempt(model, false);
+            success = true;
+            break;
+          } catch (retryErr) {
+            lastErr = retryErr;
+            if (clientAbort.signal.aborted || (!isTimeoutError(retryErr) && isAbortError(retryErr))) {
+              releaseHalfOpen(model);
+              break;
+            }
+            const rec = recordProviderFailure(model, retryErr, {
+              isFallbackTrigger: isQuotaOrOverloadError(retryErr) && orderedModels.length > attemptIndex,
+            });
+            if (isQuotaOrOverloadError(retryErr) || (rec.reason === 'timeout' && rec.openedCircuit)) {
+              incrementProviderFallback(model);
+              continue;
+            }
+            throw retryErr;
+          }
+        }
+        const isQuota = isQuotaOrOverloadError(err);
+        const rec = recordProviderFailure(model, err, {
+          isFallbackTrigger: isQuota && orderedModels.length > attemptIndex,
+          clientAborted: clientAbort.signal.aborted,
+        });
+        if (isQuota) {
+          incrementProviderFallback(model);
+          console.warn(`[MONDAY Stream] Model ${model} hit ${rec.reason}; trying fallback.`);
+          continue;
+        }
+        if (rec.reason === 'timeout' && rec.openedCircuit && orderedModels.length > attemptIndex) {
+          incrementProviderFallback(model);
+          console.warn(`[MONDAY Stream] Model ${model} circuit opened on timeout; trying fallback.`);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (clientAbort.signal.aborted || streamClosed) {
+      recordPipelineSample({
+        turnId: reqTurnId,
+        source,
+        model: usedModel,
+        fallbackUsed,
+        searchAttempted,
+        searchFallbackUsed,
+        ttsProvider: 'none',
+        ttsFallbackUsed: false,
+        sttMs: null,
+        firstTokenMs,
+        aiCompleteMs: Date.now() - tStart,
+        firstAudioMs: null,
+        totalMs: null,
+        interruptMs: null,
+        sentenceCount: sentenceIdx,
+        ttsFailures: 0,
+        contextChars: ctx.contextChars,
+        memoriesInjected: relevantMemories.length,
+        cancelled: true,
+      });
+      if (!res.writableEnded) {
+        writeEvent('cancelled', { turnId: reqTurnId });
+        res.end();
+      }
+      return;
+    }
+
+    if (!success && fullText.length === 0) {
+      throw lastErr;
+    }
+
+    // Flush any final partial sentence so TTS speaks the closing phrase
+    if (sentenceBuf.trim()) {
+      const drained = drainCompleteSentences(sentenceBuf, { flush: true });
+      for (const s of drained.sentences) {
+        writeEvent('sentence', { index: sentenceIdx++, text: s });
+      }
+    }
+
+    const aiCompleteMs = Date.now() - tStart;
+    const finalContent =
+      fullText.trim() || "I heard you, though the response came back empty. Say that again?";
+    maybeRecordRememberedFact(rawMessage, source);
+
+    const reply = appendMessage({
+      role: 'assistant',
+      content: finalContent,
+      source: replySource,
+      permissionLevel: 0,
+      sources: collectedSources.length > 0 ? collectedSources.slice(0, 6) : undefined,
+    });
+
+    recordPipelineSample({
+      turnId: reqTurnId,
+      source,
+      model: usedModel,
+      fallbackUsed,
+      searchAttempted,
+      searchFallbackUsed,
+      searchSkippedReason: !searchDecision.needed
+        ? searchDecision.reason
+        : !searchGate.allowed
+        ? 'search-circuit-open'
+        : undefined,
+      ttsProvider: 'none',
+      ttsFallbackUsed: false,
+      sttMs: null,
+      firstTokenMs: firstTokenMs ?? aiCompleteMs,
+      aiCompleteMs,
+      firstAudioMs: null,
+      totalMs: null,
+      interruptMs: null,
+      sentenceCount: sentenceIdx,
+      ttsFailures: 0,
+      contextChars: ctx.contextChars,
+      memoriesInjected: relevantMemories.length,
+      cancelled: false,
+    });
+
+    console.log(
+      `[MONDAY Stream] turn=${reqTurnId} model=${usedModel} ttft=${firstTokenMs ?? aiCompleteMs}ms complete=${aiCompleteMs}ms sentences=${sentenceIdx} fallback=${fallbackUsed} searchFallback=${searchFallbackUsed} chars=${finalContent.length}`
+    );
+
+    appendLog({
+      action: 'Responded to owner query',
+      target: usedModel,
+      level: 0,
+      approvalStatus: 'auto',
+      result:
+        collectedSources.length > 0
+          ? `Streamed via ${usedModel} (ttft ${firstTokenMs ?? aiCompleteMs}ms, total ${aiCompleteMs}ms) with ${collectedSources.length} web sources.`
+          : searchFallbackUsed
+          ? `Live web search unavailable; streamed via ${usedModel} (ttft ${firstTokenMs ?? aiCompleteMs}ms).`
+          : `Streamed via ${usedModel} (ttft ${firstTokenMs ?? aiCompleteMs}ms, total ${aiCompleteMs}ms).`,
+      source,
+    });
+
+    writeEvent('done', {
+      turnId: reqTurnId,
+      userMsg,
+      reply,
+      model: usedModel,
+      fallbackUsed,
+      searchFallbackUsed,
+      timings: { firstTokenMs: firstTokenMs ?? aiCompleteMs, aiCompleteMs },
+    });
+    res.end();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'AI streaming error';
+    const info = classifyFailure(err);
+    const httpStatus =
+      info.reason === 'timeout'
+        ? 504
+        : info.reason === 'daily-quota' || info.reason === 'rate-limit'
+        ? 429
+        : info.reason === 'overload'
+        ? 503
+        : extractHttpStatus(err) || 502;
+    console.error(`[MONDAY Stream] ERROR turn=${reqTurnId} status=${httpStatus} reason=${info.reason}:`, message);
+    appendLog({
+      action: 'AI request error',
+      target: TEXT_MODEL_ORDER.join('/'),
+      level: 0,
+      approvalStatus: 'auto',
+      result: `Failed to complete streamed interaction (${info.reason}).`,
+      error: message,
+      source,
+    });
+    writeEvent('error', {
+      turnId: reqTurnId,
+      error: message,
+      status: httpStatus,
+      cooldownReason: info.reason,
+    });
+    res.end();
   }
 });
 
@@ -2578,12 +3326,12 @@ app.post('/api/research', requireAuth, async (req: AuthedRequest, res) => {
   }
 });
 
-// Real Gemini TTS Endpoint (audioAi on v1beta)
+// Real Gemini TTS Endpoint (audioAi on v1beta) with primary -> secondary failover & persistent circuit breakers
 app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
   const ip = getClientIp(req);
   const limit = ttsLimiter.allow(`tts:${ip}`);
   if (!limit.allowed) {
-    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.` });
+    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.`, fallbackRecommended: true });
     return;
   }
 
@@ -2597,43 +3345,320 @@ app.post('/api/tts', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
   if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.', fallbackRecommended: true });
     return;
   }
 
-  try {
-    const t0 = Date.now();
-    const reqLang = req.body?.languagePreference;
-    const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
-    const langPref =
-      typeof reqLang === 'string' && validLangs.has(reqLang)
-        ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
-        : db.config.voiceSettings?.languagePreference || 'auto';
-    const genderPref: VoiceGender =
-      req.body?.gender === 'male' || req.body?.gender === 'female'
-        ? req.body.gender
-        : db.config.voiceSettings?.gender === 'male'
-        ? 'male'
-        : 'female';
-    const result = await synthesizeWithProvider(ttsProvider, text, langPref, genderPref);
-    console.log(
-      `[MONDAY TTS] OK in ${Date.now() - t0}ms provider=${result.plan.providerName} voice=${result.plan.voice}/${result.plan.gender} lang=${result.plan.languageMode}/${result.plan.language} emotion=${result.plan.emotion} segs=${result.plan.segments.length} b64len=${result.audioBase64.length}`
-    );
-    res.json({
-      audioBase64: result.audioBase64,
-      mimeType: result.mimeType,
-      voice: result.plan.voice,
-      gender: result.plan.gender,
-      emotion: result.plan.emotion,
-      language: result.plan.language,
-      languageMode: result.plan.languageMode,
-      provider: result.plan.providerName,
+  const orderedTts = getOrderedTtsModels();
+  if (orderedTts.length === 0) {
+    const primaryGate = canAttemptProvider(TTS_PROVIDER_ID);
+    const secondaryGate = canAttemptProvider(SECONDARY_TTS_MODEL);
+    const bestRetry = Math.min(primaryGate.retryInSec || 60, secondaryGate.retryInSec || 60);
+    const reason = primaryGate.cooldownReason || secondaryGate.cooldownReason || 'overload';
+    res.status(reason === 'daily-quota' || reason === 'rate-limit' ? 429 : 503).json({
+      error: `Cloud TTS cooling down (${reason}, retry in ${bestRetry}s).`,
+      fallbackRecommended: true,
+      circuitOpen: true,
+      cooldownReason: reason,
+      retryInSec: bestRetry,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'TTS generation failed.';
-    console.error('[MONDAY TTS] ERROR:', msg);
-    res.status(502).json({ error: msg });
+    return;
   }
+
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) clientAbort.abort();
+  });
+
+  const reqLang = req.body?.languagePreference;
+  const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
+  const langPref =
+    typeof reqLang === 'string' && validLangs.has(reqLang)
+      ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
+      : db.config.voiceSettings?.languagePreference || 'auto';
+  const genderPref: VoiceGender =
+    req.body?.gender === 'male' || req.body?.gender === 'female'
+      ? req.body.gender
+      : db.config.voiceSettings?.gender === 'male'
+      ? 'male'
+      : 'female';
+
+  let lastErr: unknown = new Error('No cloud TTS model available.');
+  let lastReason: string | null = null;
+  let lastStatus = 502;
+  let triedCount = 0;
+
+  for (const modelId of orderedTts) {
+    if (clientAbort.signal.aborted) return;
+    const gate = canAttemptProvider(modelId);
+    if (!gate.allowed) continue;
+
+    triedCount += 1;
+    const fallbackUsed = modelId !== PRIMARY_TTS_MODEL;
+    const provider = ttsProviders[modelId];
+    const { controller, cleanup, timedOut } = linkAbortController(clientAbort.signal, TTS_REQUEST_TIMEOUT_MS);
+    const t0 = Date.now();
+
+    try {
+      const result = await synthesizeWithProvider(provider, text, langPref, genderPref, controller.signal);
+      const elapsed = Date.now() - t0;
+      recordProviderSuccess(modelId, elapsed);
+      console.log(
+        `[MONDAY TTS] OK model=${modelId} fallback=${fallbackUsed} in ${elapsed}ms voice=${result.plan.voice}/${result.plan.gender} lang=${result.plan.languageMode} emotion=${result.plan.emotion} b64len=${result.audioBase64.length}`
+      );
+      res.setHeader('X-TTS-Model', modelId);
+      res.setHeader('X-TTS-Fallback', String(fallbackUsed));
+      res.json({
+        audioBase64: result.audioBase64,
+        mimeType: result.mimeType,
+        voice: result.plan.voice,
+        gender: result.plan.gender,
+        emotion: result.plan.emotion,
+        language: result.plan.language,
+        languageMode: result.plan.languageMode,
+        provider: modelId,
+        fallbackUsed,
+        latencyMs: elapsed,
+      });
+      return;
+    } catch (err) {
+      const effectiveErr = timedOut()
+        ? new Error(`TTS timed out after ${TTS_REQUEST_TIMEOUT_MS}ms`)
+        : err;
+      if (clientAbort.signal.aborted && !timedOut()) {
+        releaseHalfOpen(modelId);
+        return;
+      }
+      const recorded = recordProviderFailure(modelId, effectiveErr, {
+        isFallbackTrigger: orderedTts.length > triedCount,
+        clientAborted: clientAbort.signal.aborted && !timedOut(),
+      });
+      if (orderedTts.length > triedCount) {
+        incrementProviderFallback(modelId);
+      }
+      lastErr = effectiveErr;
+      lastReason = recorded.reason;
+      lastStatus =
+        recorded.reason === 'timeout'
+          ? 504
+          : recorded.reason === 'daily-quota' || recorded.reason === 'rate-limit'
+          ? 429
+          : recorded.reason === 'overload'
+          ? 503
+          : recorded.statusCode || 502;
+      const msg = effectiveErr instanceof Error ? effectiveErr.message : 'TTS generation failed.';
+      console.error(`[MONDAY TTS] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+    } finally {
+      cleanup();
+    }
+  }
+
+  if (!res.headersSent) {
+    res.status(lastStatus).json({
+      error: lastErr instanceof Error ? lastErr.message : 'TTS generation failed.',
+      fallbackRecommended: true,
+      circuitOpen: true,
+      cooldownReason: lastReason,
+    });
+  }
+});
+
+// Low-latency Streaming TTS Endpoint (primary -> secondary raw L16 PCM 24kHz mono 16-bit LE failover)
+app.post('/api/tts/stream', requireAuth, async (req: AuthedRequest, res) => {
+  const ip = getClientIp(req);
+  const limit = ttsLimiter.allow(`tts:${ip}`);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `TTS rate limit reached. Try again in ${limit.retryAfterSec}s.`, fallbackRecommended: true });
+    return;
+  }
+
+  const text = String(req.body?.text || '').trim().slice(0, 600);
+  if (!text) {
+    res.status(400).json({ error: 'Text is required.' });
+    return;
+  }
+  if (db.emergencyStopped || !db.config.ttsEnabled) {
+    res.status(204).end();
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.', fallbackRecommended: true });
+    return;
+  }
+
+  const orderedTts = getOrderedTtsModels();
+  if (orderedTts.length === 0) {
+    const primaryGate = canAttemptProvider(TTS_PROVIDER_ID);
+    const secondaryGate = canAttemptProvider(SECONDARY_TTS_MODEL);
+    const bestRetry = Math.min(primaryGate.retryInSec || 60, secondaryGate.retryInSec || 60);
+    const reason = primaryGate.cooldownReason || secondaryGate.cooldownReason || 'overload';
+    res.status(reason === 'daily-quota' || reason === 'rate-limit' ? 429 : 503).json({
+      error: `Cloud TTS cooling down (${reason}, retry in ${bestRetry}s).`,
+      fallbackRecommended: true,
+      circuitOpen: true,
+      cooldownReason: reason,
+      retryInSec: bestRetry,
+    });
+    return;
+  }
+
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) clientAbort.abort();
+  });
+
+  const reqLang = req.body?.languagePreference;
+  const validLangs = new Set(['auto', 'en-US', 'bn-BD', 'mixed']);
+  const langPref =
+    typeof reqLang === 'string' && validLangs.has(reqLang)
+      ? (reqLang as 'auto' | 'en-US' | 'bn-BD' | 'mixed')
+      : db.config.voiceSettings?.languagePreference || 'auto';
+  const genderPref: VoiceGender =
+    req.body?.gender === 'male' || req.body?.gender === 'female'
+      ? req.body.gender
+      : db.config.voiceSettings?.gender === 'male'
+      ? 'male'
+      : 'female';
+
+  let lastErr: unknown = new Error('No cloud TTS model available.');
+  let lastReason: string | null = null;
+  let lastStatus = 502;
+  let triedCount = 0;
+
+  for (const modelId of orderedTts) {
+    if (clientAbort.signal.aborted) return;
+    const gate = canAttemptProvider(modelId);
+    if (!gate.allowed) continue;
+
+    triedCount += 1;
+    const fallbackUsed = modelId !== PRIMARY_TTS_MODEL;
+    const provider = ttsProviders[modelId];
+    const plan = buildVoiceSynthesisPlan(text, langPref, provider.id, genderPref);
+    const { controller, cleanup, timedOut } = linkAbortController(clientAbort.signal, TTS_REQUEST_TIMEOUT_MS);
+    const t0 = Date.now();
+    let firstChunkMs: number | null = null;
+    let totalBytes = 0;
+
+    try {
+      if (!provider.synthesizeStream) {
+        throw new Error('Streaming synthesis unavailable on active TTS provider.');
+      }
+
+      const gen = provider.synthesizeStream(text, plan, controller.signal);
+      const first = await gen.next();
+      if (first.done || !first.value) {
+        throw new Error('TTS stream returned no audio chunks.');
+      }
+
+      firstChunkMs = Date.now() - t0;
+      recordProviderSuccess(modelId, firstChunkMs);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Audio-Format', 'audio/l16;rate=24000;channels=1');
+      res.setHeader('X-Voice-Name', plan.voice);
+      res.setHeader('X-Voice-Emotion', plan.emotion);
+      res.setHeader('X-TTS-Model', modelId);
+      res.setHeader('X-TTS-Fallback', String(fallbackUsed));
+      res.setHeader('X-TTS-First-Chunk-Ms', String(firstChunkMs));
+      res.setHeader('Cache-Control', 'no-store');
+      res.flushHeaders?.();
+
+      res.write(first.value.data);
+      totalBytes += first.value.data.length;
+
+      for await (const chunk of gen) {
+        if (clientAbort.signal.aborted || res.writableEnded) break;
+        res.write(chunk.data);
+        totalBytes += chunk.data.length;
+      }
+
+      console.log(
+        `[MONDAY TTS Stream] OK model=${modelId} fallback=${fallbackUsed} firstChunk=${firstChunkMs}ms total=${Date.now() - t0}ms bytes=${totalBytes} voice=${plan.voice}/${plan.gender} emotion=${plan.emotion}`
+      );
+      if (!res.writableEnded) res.end();
+      return;
+    } catch (err) {
+      const effectiveErr = timedOut()
+        ? new Error(`TTS stream timed out after ${TTS_REQUEST_TIMEOUT_MS}ms`)
+        : err;
+      if (clientAbort.signal.aborted && !timedOut()) {
+        releaseHalfOpen(modelId);
+        return;
+      }
+      const recorded = recordProviderFailure(modelId, effectiveErr, {
+        isFallbackTrigger: orderedTts.length > triedCount,
+        clientAborted: clientAbort.signal.aborted && !timedOut(),
+      });
+      if (orderedTts.length > triedCount) {
+        incrementProviderFallback(modelId);
+      }
+      lastErr = effectiveErr;
+      lastReason = recorded.reason;
+      lastStatus =
+        recorded.reason === 'timeout'
+          ? 504
+          : recorded.reason === 'daily-quota' || recorded.reason === 'rate-limit'
+          ? 429
+          : recorded.reason === 'overload'
+          ? 503
+          : recorded.statusCode || 502;
+      const msg = effectiveErr instanceof Error ? effectiveErr.message : 'TTS stream failed.';
+      console.error(`[MONDAY TTS Stream] ERROR model=${modelId} status=${lastStatus} reason=${recorded.reason}:`, msg);
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  if (!res.headersSent) {
+    res.status(lastStatus).json({
+      error: lastErr instanceof Error ? lastErr.message : 'TTS stream failed.',
+      fallbackRecommended: true,
+      circuitOpen: true,
+      cooldownReason: lastReason,
+    });
+  }
+});
+
+// Pipeline Performance Telemetry & Circuit Breaker Diagnostics
+app.get('/api/metrics/pipeline', requireAuth, (_req, res) => {
+  res.json(getPipelineHealthSnapshot());
+});
+
+app.post('/api/metrics/pipeline', requireAuth, (req: AuthedRequest, res) => {
+  const turnId = typeof req.body?.turnId === 'string' ? req.body.turnId.trim() : '';
+  if (!turnId) {
+    res.status(400).json({ error: 'turnId is required.' });
+    return;
+  }
+  const updated = patchClientTiming({
+    turnId,
+    sttMs: req.body?.sttMs,
+    firstAudioMs: req.body?.firstAudioMs,
+    totalMs: req.body?.totalMs,
+    interruptMs: req.body?.interruptMs,
+    ttsProvider: req.body?.ttsProvider,
+    ttsFallbackUsed: req.body?.ttsFallbackUsed,
+    ttsFailures: req.body?.ttsFailures,
+    sentenceCount: req.body?.sentenceCount,
+    cancelled: req.body?.cancelled,
+  });
+  res.json({ ok: true, sample: updated });
+});
+
+app.post('/api/metrics/reset-breakers', requireOwner, (req: AuthedRequest, res) => {
+  resetAllCircuitBreakers();
+  appendLog({
+    action: 'Reset AI circuit breakers',
+    target: 'pipeline-health',
+    level: 1,
+    approvalStatus: 'auto',
+    result: 'All model, search, and TTS circuit breakers reset to closed.',
+    source: deriveSource(req.authSession),
+  });
+  res.json(getPipelineHealthSnapshot());
 });
 
 // Mount Vite in dev or static dist in production

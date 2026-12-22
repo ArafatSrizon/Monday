@@ -4,7 +4,21 @@
     "voice": "Kore",
     "ttsEnabled": true,
     "autoSpeak": true,
-    "personalityNote": "Calm, direct, articulate, lightly dry-witted when appropriate, and willing to challenge flawed assumptions while respecting the owner."
+    "personalityNote": "Calm, direct, articulate, lightly dry-witted when appropriate, and willing to challenge flawed assumptions while respecting the owner.",
+    "voiceSettings": {
+      "speed": 1,
+      "volume": 0.92,
+      "languagePreference": "auto",
+      "gender": "female",
+      "wakeWordEnabled": false,
+      "allowInterrupt": true,
+      "listeningMode": "push-to-talk",
+      "preferredMicId": "",
+      "preferredSpeakerId": "",
+      "localTtsFallback": true,
+      "endpointSilenceMs": 900,
+      "ttsFirstChunkTimeoutMs": 3000
+    }
   },
   "messages": [
     {
@@ -73,6 +87,393 @@
       "permissionLevel": 0,
       "id": "msg_fd3b6477d976",
       "timestamp": "2026-12-19T18:22:35.760Z"
+    },
+    {
+      "role": "user",
+      "content": "Hey MONDAY, give me two crisp sentences on why low-latency streaming matters.",
+      "source": "voice-desktop",
+      "id": "msg_4d768e159b26",
+      "timestamp": "2026-12-22T07:13:07.459Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Low-latency streaming is what turns a digital broadcast into a genuine conversation, removing the awkward lag that kills real-time engagement. Without it, live",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_0c48b43c71dc",
+      "timestamp": "2026-12-22T07:13:16.889Z"
+    },
+    {
+      "role": "user",
+      "content": "Explain distributed consensus in detail.",
+      "source": "voice-desktop",
+      "id": "msg_2e5ea810ace9",
+      "timestamp": "2026-12-22T07:13:18.126Z"
+    },
+    {
+      "role": "user",
+      "content": "Quick test: reply in one short sentence.",
+      "source": "voice-desktop",
+      "id": "msg_7050302aefa7",
+      "timestamp": "2026-12-22T07:13:18.297Z"
+    },
+    {
+      "role": "user",
+      "content": "Give me two short sentences confirming streaming is live.",
+      "source": "voice-desktop",
+      "id": "msg_5b0d7b5cf357",
+      "timestamp": "2026-12-22T07:14:01.145Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Streaming is live and stable across all connected nodes, Srizon. You're good to roll whenever you are.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_e41abc99b59d",
+      "timestamp": "2026-12-22T07:14:02.049Z"
+    },
+    {
+      "role": "user",
+      "content": "One short sentence: confirm legacy endpoint works.",
+      "source": "voice-desktop",
+      "id": "msg_5d1945af1032",
+      "timestamp": "2026-12-22T07:14:02.063Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Legacy endpoint is verified and responding cleanly, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_8c74b85983de",
+      "timestamp": "2026-12-22T07:14:08.355Z"
+    },
+    {
+      "role": "user",
+      "content": "Explain consensus protocols in detail.",
+      "source": "voice-desktop",
+      "id": "msg_a2c118431b1e",
+      "timestamp": "2026-12-22T07:14:08.364Z"
+    },
+    {
+      "role": "user",
+      "content": "Hey MONDAY, quick check—how are you doing tonight?",
+      "source": "voice-desktop",
+      "id": "msg_8f92d31de6db",
+      "timestamp": "2026-12-22T08:35:48.214Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Everything's running smoothly on my end tonight, Srizon, and I'm ready whenever you are. How are things looking on your side?",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_6fe6f3f9e13b",
+      "timestamp": "2026-12-22T08:35:53.969Z"
+    },
+    {
+      "role": "user",
+      "content": "Give me two short tips to stay focused while coding late.",
+      "source": "voice-desktop",
+      "id": "msg_067cca103f5e",
+      "timestamp": "2026-12-22T08:35:55.324Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Keep a glass of water right by your desk and dim your screen just enough to cut the glare. A clean, uncluttered workspace does wonders for keeping the mind from wandering when the hours stretch on.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_a8aa417315c7",
+      "timestamp": "2026-12-22T08:35:56.052Z"
+    },
+    {
+      "role": "user",
+      "content": "What is the difference between latency and throughput in one or two sentences?",
+      "source": "voice-desktop",
+      "id": "msg_abdd522b8e9c",
+      "timestamp": "2026-12-22T08:35:57.817Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Think of latency as the time it takes for a single data packet to make the trip, while throughput is the total volume of data that can move across that pipe per second. You can have a massive water pipe, Srizon, but if the water takes a full minute just to enter it, that's high latency.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_7fcadef24039",
+      "timestamp": "2026-12-22T08:35:58.742Z"
+    },
+    {
+      "role": "user",
+      "content": "I am feeling a little tired right now. Say something brief and encouraging.",
+      "source": "voice-desktop",
+      "id": "msg_5478651976c0",
+      "timestamp": "2026-12-22T08:36:01.460Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Put the keyboard down for a few minutes, Srizon, and let your eyes rest. The code isn't going anywhere, and you'll write cleaner architecture tomorrow after a real pause.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_faaa0a3058b5",
+      "timestamp": "2026-12-22T08:36:02.300Z"
+    },
+    {
+      "role": "user",
+      "content": "আমি এখন একটা প্রজেক্ট টেস্ট করছি। সংক্ষেপে বলো কেমন চলছে।",
+      "source": "voice-desktop",
+      "id": "msg_8d9c1fdb3df7",
+      "timestamp": "2026-12-22T08:36:26.418Z"
+    },
+    {
+      "role": "assistant",
+      "content": "টেস্টিং তো বেশ ভালোই এগোচ্ছে মনে হচ্ছে, স্রিজন। সিস্টেম স্টেবল আছে, আর তোমার সাথে কাজটাও স্মুথলি চলছে—বাকিটা তুমি রান করলেই দেখা যাবে।",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_24a7083248db",
+      "timestamp": "2026-12-22T08:36:27.488Z"
+    },
+    {
+      "role": "user",
+      "content": "Remind me what the three main safety levels are in brief.",
+      "source": "voice-desktop",
+      "id": "msg_d3b35367870b",
+      "timestamp": "2026-12-22T08:36:59.297Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Level 0 is observation, Level 1 covers routine workspace tasks, and Level 2 requires explicit confirmation from you before I touch anything destructive, Srizon. Level 3 is permanently locked out for safety.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_4025723cb452",
+      "timestamp": "2026-12-22T08:37:07.191Z"
+    },
+    {
+      "role": "user",
+      "content": "How does caching reduce backend latency? Two crisp sentences.",
+      "source": "voice-desktop",
+      "id": "msg_400e6a412d7d",
+      "timestamp": "2026-12-22T08:37:31.402Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Caching stores frequently accessed data closer to the user or in faster memory, bypassing heavy database queries and slow computations entirely. This drastically cuts round-trip time, serving repeated requests in milliseconds instead of seconds.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_c7ce0353ad7b",
+      "timestamp": "2026-12-22T08:37:32.717Z"
+    },
+    {
+      "role": "user",
+      "content": "Tell me a tiny dry joke about software bugs.",
+      "source": "voice-desktop",
+      "id": "msg_6e9962c713e9",
+      "timestamp": "2026-12-22T08:37:56.938Z"
+    },
+    {
+      "role": "assistant",
+      "content": "There are only two hard things in computer science: cache invalidation, naming things, and off-by-one errors. At least bugs keep us company when everyone else has gone to sleep, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_21bf97ba338c",
+      "timestamp": "2026-12-22T08:37:57.915Z"
+    },
+    {
+      "role": "user",
+      "content": "My CPU and RAM look okay right now. What should I check next if an app feels slow?",
+      "source": "voice-desktop",
+      "id": "msg_edbc638ef335",
+      "timestamp": "2026-12-22T08:37:57.930Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Since your hardware resources are completely fine, Srizon, check the browser or application logs next for memory leaks and runaway background threads. You might also want to inspect network waterfall timings to see if an external API is quietly stalling your UI thread.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_280e4a151362",
+      "timestamp": "2026-12-22T08:37:59.285Z"
+    },
+    {
+      "role": "user",
+      "content": "আজকের সেশনটা শেষ করছি। সংক্ষেপে শুভরাত্রি বলো।",
+      "source": "voice-desktop",
+      "id": "msg_6bbf700a5c8a",
+      "timestamp": "2026-12-22T08:37:59.314Z"
+    },
+    {
+      "role": "assistant",
+      "content": "আজকের মতো তাহলে এখানেই ইতি টানছি, স্রিজন। দারুণ একটা সেশন গেল, এবার ভালোমতো বিশ্রাম নিন। শুভ রাত্রি।",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_bdcb367ae489",
+      "timestamp": "2026-12-22T08:38:00.187Z"
+    },
+    {
+      "role": "user",
+      "content": "samander what's the weather look like today",
+      "source": "voice-desktop",
+      "id": "msg_bda576b0eb12",
+      "timestamp": "2026-12-22T08:38:04.574Z"
+    },
+    {
+      "role": "user",
+      "content": "Monday what's the weather look like today",
+      "source": "voice-desktop",
+      "id": "msg_9afbff536a2c",
+      "timestamp": "2026-12-22T08:38:25.859Z"
+    },
+    {
+      "role": "user",
+      "content": "Explain WebSockets in four sentences.",
+      "source": "voice-desktop",
+      "id": "msg_acbaa7506b0f",
+      "timestamp": "2026-12-22T08:41:12.432Z"
+    },
+    {
+      "role": "user",
+      "content": "Say hello in one crisp sentence.",
+      "source": "desktop",
+      "id": "msg_4d858057b806",
+      "timestamp": "2026-12-22T09:00:47.025Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Hello, Srizon—it is good to hear your voice again.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_6753e8aa6761",
+      "timestamp": "2026-12-22T09:00:47.972Z"
+    },
+    {
+      "role": "user",
+      "content": "What is 14 times 6? Reply in one short sentence.",
+      "source": "desktop",
+      "id": "msg_45d5e3636616",
+      "timestamp": "2026-12-22T09:00:48.736Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Fourteen times six is eighty-four, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_308889ed5a4e",
+      "timestamp": "2026-12-22T09:00:49.788Z"
+    },
+    {
+      "role": "user",
+      "content": "Give me one practical tip to focus while coding.",
+      "source": "desktop",
+      "id": "msg_f3fbdeaf9eeb",
+      "timestamp": "2026-12-22T09:00:50.265Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Try the single-task loop: open just one file, put on your headphones, and commit to solving a single function before you touch your browser again. It cuts through the cognitive noise faster than any productivity app.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_0abacc773a9f",
+      "timestamp": "2026-12-22T09:00:55.195Z"
+    },
+    {
+      "role": "user",
+      "content": "Name two major cities in Bangladesh in one sentence.",
+      "source": "desktop",
+      "id": "msg_3720d280d41c",
+      "timestamp": "2026-12-22T09:00:55.714Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Dhaka and Chattogram stand as the two major economic and cultural centers of Bangladesh, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_ddaad45f7235",
+      "timestamp": "2026-12-22T09:00:57.340Z"
+    },
+    {
+      "role": "user",
+      "content": "Explain what a circuit breaker does in software in one sentence.",
+      "source": "desktop",
+      "id": "msg_43f631d0b14b",
+      "timestamp": "2026-12-22T09:00:57.955Z"
+    },
+    {
+      "role": "assistant",
+      "content": "A circuit breaker in software temporarily halts calls to a failing external service so your application can fail fast and recover without cascading errors, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_b6be88c90d91",
+      "timestamp": "2026-12-22T09:01:04.533Z"
+    },
+    {
+      "role": "user",
+      "content": "Should I drink water right now? One witty sentence.",
+      "source": "desktop",
+      "id": "msg_a8fb97d12371",
+      "timestamp": "2026-12-22T09:01:04.625Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Unless you are moonlighting as a houseplant, Srizon, the answer is almost certainly yes—go ahead and hydrate before your keyboard forgets what water looks like.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_a19965ff58ff",
+      "timestamp": "2026-12-22T09:01:11.557Z"
+    },
+    {
+      "role": "user",
+      "content": "What color is the clear daytime sky? One short sentence.",
+      "source": "desktop",
+      "id": "msg_b314ec13beaa",
+      "timestamp": "2026-12-22T09:01:11.562Z"
+    },
+    {
+      "role": "assistant",
+      "content": "The clear daytime sky is blue, Srizon, thanks to Rayleigh scattering of sunlight by Earth's atmosphere.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_f5c351fec4dc",
+      "timestamp": "2026-12-22T09:01:15.844Z"
+    },
+    {
+      "role": "user",
+      "content": "Give me a 1-sentence morning status greeting.",
+      "source": "desktop",
+      "id": "msg_b3b4b0bd3441",
+      "timestamp": "2026-12-22T09:01:15.852Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Good morning, Srizon; all systems are tranquil, CPU is resting at one percent, and the local workspace is ready whenever you are.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_e0e94082ebb4",
+      "timestamp": "2026-12-22T09:01:18.267Z"
+    },
+    {
+      "role": "user",
+      "content": "Tell me one fact about Jupiter in one sentence.",
+      "source": "desktop",
+      "id": "msg_b0264dcd6b95",
+      "timestamp": "2026-12-22T09:01:18.272Z"
+    },
+    {
+      "role": "assistant",
+      "content": "Jupiter is the solar system's heaviest planet, Srizon, boasting more mass than all other planets combined while still being mostly swirling hydrogen and helium.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_3a222ace4bbe",
+      "timestamp": "2026-12-22T09:01:24.664Z"
+    },
+    {
+      "role": "user",
+      "content": "Confirm you are ready for my next command in one short sentence.",
+      "source": "desktop",
+      "id": "msg_426df56f9977",
+      "timestamp": "2026-12-22T09:01:24.672Z"
+    },
+    {
+      "role": "assistant",
+      "content": "I am ready whenever you are, Srizon.",
+      "source": "desktop",
+      "permissionLevel": 0,
+      "id": "msg_6dc27f222682",
+      "timestamp": "2026-12-22T09:01:25.512Z"
     }
   ],
   "memories": [
@@ -81,28 +482,48 @@
       "key": "Owner Identity",
       "value": "Primary owner is Srizon (alias Arafat configurable in Config). All high-impact operations require explicit owner confirmation.",
       "category": "rule",
-      "updatedAt": "2026-12-19T17:55:42.444Z"
+      "createdAt": "2026-12-19T17:55:42.444Z",
+      "updatedAt": "2026-12-19T17:55:42.444Z",
+      "source": "legacy-state",
+      "epistemicStatus": "unverified",
+      "confirmed": false,
+      "archived": false
     },
     {
       "id": "mem_style",
       "key": "Communication Style",
       "value": "Prefers concise, direct, well-structured briefings with grounded sources and clean visual data panels.",
       "category": "preference",
-      "updatedAt": "2026-12-19T17:55:42.444Z"
+      "createdAt": "2026-12-19T17:55:42.444Z",
+      "updatedAt": "2026-12-19T17:55:42.444Z",
+      "source": "legacy-state",
+      "epistemicStatus": "unverified",
+      "confirmed": false,
+      "archived": false
     },
     {
       "id": "mem_devices",
       "key": "Companion Ecosystem",
       "value": "Uses a Windows host as the primary Monday engine paired with an Android companion client sharing history and memory.",
       "category": "project",
-      "updatedAt": "2026-12-19T17:55:42.444Z"
+      "createdAt": "2026-12-19T17:55:42.444Z",
+      "updatedAt": "2026-12-19T17:55:42.444Z",
+      "source": "legacy-state",
+      "epistemicStatus": "unverified",
+      "confirmed": false,
+      "archived": false
     },
     {
       "id": "mem_safety",
       "key": "Boundary Policy",
       "value": "Four-tier computer control active: Level 0 observe, Level 1 routine, Level 2 explicit UI confirmation, Level 3 permanently blocked.",
       "category": "rule",
-      "updatedAt": "2026-12-19T17:55:42.444Z"
+      "createdAt": "2026-12-19T17:55:42.444Z",
+      "updatedAt": "2026-12-19T17:55:42.444Z",
+      "source": "legacy-state",
+      "epistemicStatus": "unverified",
+      "confirmed": false,
+      "archived": false
     }
   ],
   "reports": [
@@ -342,7 +763,7 @@
   ],
   "activeReportId": null,
   "permissions": {
-    "computerControlEnabled": true,
+    "computerControlEnabled": false,
     "internetAccessEnabled": true,
     "microphoneEnabled": true,
     "allowRoutineFileWrites": true,
@@ -467,10 +888,545 @@
       "source": "voice-desktop",
       "prevHash": "88bd7c57b814cadd34fcebf83e3ee0fa2a9af3e7dd5bdcde5413a08bcd19ec9d",
       "hash": "9593c5515ca38946368ee68f1f447324bf924263e73b64a5b18359f2dcc92fce"
+    },
+    {
+      "id": "log_d59c8b720110",
+      "timestamp": "2026-12-22T07:13:16.890Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 8644ms, total 9416ms).",
+      "source": "voice-desktop",
+      "prevHash": "9593c5515ca38946368ee68f1f447324bf924263e73b64a5b18359f2dcc92fce",
+      "hash": "68182b822beb1ba96a0fb7a65069e956e055b85ec827a8056353f2903b599784"
+    },
+    {
+      "id": "log_886d94202162",
+      "timestamp": "2026-12-22T07:13:18.280Z",
+      "action": "AI request error",
+      "target": "gemini-3.5-flash-lite/gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete streamed interaction.",
+      "error": "Unexpected HTTP client error: Error: Client disconnected",
+      "source": "voice-desktop",
+      "prevHash": "68182b822beb1ba96a0fb7a65069e956e055b85ec827a8056353f2903b599784",
+      "hash": "8aa22e1de8a8d9f82c34b40108fb9d05ad181e0d9715dcc1ebebac1445e1161a"
+    },
+    {
+      "id": "log_2ddb313407ba",
+      "timestamp": "2026-12-22T07:13:18.306Z",
+      "action": "AI request error",
+      "target": "gemini-3.5-flash-lite/gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete interaction.",
+      "error": "Request aborted by client: AbortError: This operation was aborted",
+      "source": "voice-desktop",
+      "prevHash": "8aa22e1de8a8d9f82c34b40108fb9d05ad181e0d9715dcc1ebebac1445e1161a",
+      "hash": "21022283e7c04ed21190856dbdcf6525732ff547d45762177bf6f730e1e261cc"
+    },
+    {
+      "id": "log_8c8efa52b2e0",
+      "timestamp": "2026-12-22T07:14:02.051Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 718ms, total 893ms).",
+      "source": "voice-desktop",
+      "prevHash": "21022283e7c04ed21190856dbdcf6525732ff547d45762177bf6f730e1e261cc",
+      "hash": "670532dfd219f19463119c5eb8d8893a1815ce93a28beddd82ac748e80ad3a4a"
+    },
+    {
+      "id": "log_72ed9cde6618",
+      "timestamp": "2026-12-22T07:14:08.356Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Replied via gemini-3.5-flash-lite (6285ms).",
+      "source": "voice-desktop",
+      "prevHash": "670532dfd219f19463119c5eb8d8893a1815ce93a28beddd82ac748e80ad3a4a",
+      "hash": "17333fd3ce95dbd9c309deff31582337837cebf1209748e2f35a134404db546e"
+    },
+    {
+      "id": "log_ef4b00830bea",
+      "timestamp": "2026-12-22T08:35:53.970Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 5592ms, total 5746ms).",
+      "source": "voice-desktop",
+      "prevHash": "17333fd3ce95dbd9c309deff31582337837cebf1209748e2f35a134404db546e",
+      "hash": "cb739aa5f269b0ddfce7d8a4aadbef7ca3a49211c887347da60d4dcf498ede23"
+    },
+    {
+      "id": "log_6631ac41a997",
+      "timestamp": "2026-12-22T08:35:56.054Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 485ms, total 714ms).",
+      "source": "voice-desktop",
+      "prevHash": "cb739aa5f269b0ddfce7d8a4aadbef7ca3a49211c887347da60d4dcf498ede23",
+      "hash": "56750234aceb853ea665bfdc786bcdcbc436329d49153e1db8858ea729f767f7"
+    },
+    {
+      "id": "log_d2434e95f75c",
+      "timestamp": "2026-12-22T08:35:58.745Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 637ms, total 919ms).",
+      "source": "voice-desktop",
+      "prevHash": "56750234aceb853ea665bfdc786bcdcbc436329d49153e1db8858ea729f767f7",
+      "hash": "0775e7c77c1bbfc0c0e7ebb1fa9fa9b4904cb341e694bbf1be1c48e7cee37bbd"
+    },
+    {
+      "id": "log_52b308b4a73e",
+      "timestamp": "2026-12-22T08:36:02.301Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 651ms, total 835ms).",
+      "source": "voice-desktop",
+      "prevHash": "0775e7c77c1bbfc0c0e7ebb1fa9fa9b4904cb341e694bbf1be1c48e7cee37bbd",
+      "hash": "34fb2590cfa977bd3d6c8d179ee09225f5418218c1f6d4a28ea22a1ad35c3d49"
+    },
+    {
+      "id": "log_8349f4d82556",
+      "timestamp": "2026-12-22T08:36:27.489Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 742ms, total 1064ms).",
+      "source": "voice-desktop",
+      "prevHash": "34fb2590cfa977bd3d6c8d179ee09225f5418218c1f6d4a28ea22a1ad35c3d49",
+      "hash": "d261c17be7784f97bcca37f73ae52818f88681f177537687b43491e9fa09b918"
+    },
+    {
+      "id": "log_7ac8723cba3f",
+      "timestamp": "2026-12-22T08:37:07.192Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 1236ms, total 7884ms).",
+      "source": "voice-desktop",
+      "prevHash": "d261c17be7784f97bcca37f73ae52818f88681f177537687b43491e9fa09b918",
+      "hash": "5c6a978d6ac821ec8f7e18a4c04defcd45e0c7d86a2521f4d686e14e61fab795"
+    },
+    {
+      "id": "log_039b04a7e9d8",
+      "timestamp": "2026-12-22T08:37:32.718Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 506ms, total 1311ms).",
+      "source": "voice-desktop",
+      "prevHash": "5c6a978d6ac821ec8f7e18a4c04defcd45e0c7d86a2521f4d686e14e61fab795",
+      "hash": "5a34cc560738dedad7bee0dd5556a905455040718d1bfcc1ee1bc7ca263182da"
+    },
+    {
+      "id": "log_3f2ee8210b9c",
+      "timestamp": "2026-12-22T08:37:57.916Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 771ms, total 972ms).",
+      "source": "voice-desktop",
+      "prevHash": "5a34cc560738dedad7bee0dd5556a905455040718d1bfcc1ee1bc7ca263182da",
+      "hash": "dbe41a11d0c29ce6367ec41f3768b24c3e3a4be311d05b70549907482a78afc4"
+    },
+    {
+      "id": "log_6db3deee857c",
+      "timestamp": "2026-12-22T08:37:59.287Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 1061ms, total 1348ms).",
+      "source": "voice-desktop",
+      "prevHash": "dbe41a11d0c29ce6367ec41f3768b24c3e3a4be311d05b70549907482a78afc4",
+      "hash": "2d3294a2bb077fdce2ef56c754933b0f4e8e9e5f8d33585f34e0443091bb3868"
+    },
+    {
+      "id": "log_a35067122403",
+      "timestamp": "2026-12-22T08:38:00.189Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 683ms, total 870ms).",
+      "source": "voice-desktop",
+      "prevHash": "2d3294a2bb077fdce2ef56c754933b0f4e8e9e5f8d33585f34e0443091bb3868",
+      "hash": "003d1464ead3c34cc8473b018dd496d2973251a1f45f20fe9dcf19154db307f0"
+    },
+    {
+      "id": "log_86b78d46a906",
+      "timestamp": "2026-12-22T08:38:34.351Z",
+      "action": "EMERGENCY STOP ACTIVATED",
+      "target": "all-automation",
+      "level": 0,
+      "approvalStatus": "stopped",
+      "result": "Halted speech, research commit path, pending approvals, and computer control.",
+      "source": "desktop",
+      "prevHash": "003d1464ead3c34cc8473b018dd496d2973251a1f45f20fe9dcf19154db307f0",
+      "hash": "4175dff63dd4a23f1f5142f5ba50c3222ae1f5af2e8b1e32374c8543b3b37f65"
+    },
+    {
+      "id": "log_0abce69aea3f",
+      "timestamp": "2026-12-22T08:38:36.608Z",
+      "action": "System resumed by owner",
+      "target": "host-core",
+      "level": 1,
+      "approvalStatus": "approved",
+      "result": "Emergency stop cleared. Computer control remains disabled until explicitly re-enabled.",
+      "source": "desktop",
+      "prevHash": "4175dff63dd4a23f1f5142f5ba50c3222ae1f5af2e8b1e32374c8543b3b37f65",
+      "hash": "b273cfcf4f027dc6876217ac755e8adc12dcdb87f5b9a2e65577a88bd0737a71"
+    },
+    {
+      "id": "log_631d6bb6fd10",
+      "timestamp": "2026-12-22T08:38:36.888Z",
+      "action": "AI request error",
+      "target": "gemini-3.5-flash-lite/gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete streamed interaction.",
+      "error": "Unexpected HTTP client error: Error: Upstream request timed out after 28000ms",
+      "source": "voice-desktop",
+      "prevHash": "b273cfcf4f027dc6876217ac755e8adc12dcdb87f5b9a2e65577a88bd0737a71",
+      "hash": "7366da7381b5df307121741a403f47eae376ee011193f78249f711741fa0469a"
+    },
+    {
+      "id": "log_ab14464d50c9",
+      "timestamp": "2026-12-22T08:38:58.167Z",
+      "action": "AI request error",
+      "target": "gemini-3.5-flash-lite/gemini-helium",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Failed to complete streamed interaction.",
+      "error": "Unexpected HTTP client error: Error: Upstream request timed out after 28000ms",
+      "source": "voice-desktop",
+      "prevHash": "7366da7381b5df307121741a403f47eae376ee011193f78249f711741fa0469a",
+      "hash": "49cb0557db35947b779879583f5197ff8f1b405bece0b3b4390c9dc0f91a278b"
+    },
+    {
+      "id": "log_981cc80e74f9",
+      "timestamp": "2026-12-22T08:41:12.421Z",
+      "action": "Configuration updated",
+      "target": "host-config",
+      "level": 1,
+      "approvalStatus": "auto",
+      "result": "Owner=Srizon, TTS=true, Gender=male, Voice=Charon, Lang=auto, Speed=1",
+      "source": "desktop",
+      "prevHash": "49cb0557db35947b779879583f5197ff8f1b405bece0b3b4390c9dc0f91a278b",
+      "hash": "239ca72272bb5cce0d97d1468cf35d02186080f2b2630beb137340a54cda5f3a"
+    },
+    {
+      "id": "log_82440de13baa",
+      "timestamp": "2026-12-22T08:41:12.426Z",
+      "action": "Configuration updated",
+      "target": "host-config",
+      "level": 1,
+      "approvalStatus": "auto",
+      "result": "Owner=Srizon, TTS=true, Gender=female, Voice=Kore, Lang=auto, Speed=1",
+      "source": "desktop",
+      "prevHash": "239ca72272bb5cce0d97d1468cf35d02186080f2b2630beb137340a54cda5f3a",
+      "hash": "562281f7df20f787f35479452668c5fa5308eba5239d91c3c77886e39cc93072"
+    },
+    {
+      "id": "log_020d17c8a18a",
+      "timestamp": "2026-12-22T09:00:47.000Z",
+      "action": "Reset AI circuit breakers",
+      "target": "pipeline-health",
+      "level": 1,
+      "approvalStatus": "auto",
+      "result": "All model, search, and TTS circuit breakers reset to closed.",
+      "source": "desktop",
+      "prevHash": "562281f7df20f787f35479452668c5fa5308eba5239d91c3c77886e39cc93072",
+      "hash": "480ba471399da16c25363ec15aaba1adacd05998880de148f996f2b31abb5423"
+    },
+    {
+      "id": "log_5aab4552d640",
+      "timestamp": "2026-12-22T09:00:47.973Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 816ms, total 938ms).",
+      "source": "desktop",
+      "prevHash": "480ba471399da16c25363ec15aaba1adacd05998880de148f996f2b31abb5423",
+      "hash": "ab882cd1d767d846d145e5cc206dd6c65722db7d001dc98eb71244bae77bbc57"
+    },
+    {
+      "id": "log_196ae9f1e069",
+      "timestamp": "2026-12-22T09:00:49.789Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 950ms, total 1045ms).",
+      "source": "desktop",
+      "prevHash": "ab882cd1d767d846d145e5cc206dd6c65722db7d001dc98eb71244bae77bbc57",
+      "hash": "3e13ed1de66ce3163b0ef82482a998a754d08d538c19ab8e79b89e29334e282c"
+    },
+    {
+      "id": "log_c506b0012c45",
+      "timestamp": "2026-12-22T09:00:55.196Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 4634ms, total 4925ms).",
+      "source": "desktop",
+      "prevHash": "3e13ed1de66ce3163b0ef82482a998a754d08d538c19ab8e79b89e29334e282c",
+      "hash": "89f36cf30558b7ac6809328ab3a18db1c4ff4e4a4cf7e01a0ea31c793e60294a"
+    },
+    {
+      "id": "log_4ec0e316f740",
+      "timestamp": "2026-12-22T09:00:57.342Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 1509ms, total 1622ms).",
+      "source": "desktop",
+      "prevHash": "89f36cf30558b7ac6809328ab3a18db1c4ff4e4a4cf7e01a0ea31c793e60294a",
+      "hash": "87c2c1ea1991e7d2469a313cb5caa8a9cf3b73f7338d64f3caa9a5c936da699d"
+    },
+    {
+      "id": "log_32a0253860fb",
+      "timestamp": "2026-12-22T09:01:04.535Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 6379ms, total 6573ms).",
+      "source": "desktop",
+      "prevHash": "87c2c1ea1991e7d2469a313cb5caa8a9cf3b73f7338d64f3caa9a5c936da699d",
+      "hash": "a3e0e451a6a5974199417e4f6b46d284d3510b2d06e3a33e949c995793bd3550"
+    },
+    {
+      "id": "log_ebe3b21f30e4",
+      "timestamp": "2026-12-22T09:01:11.558Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 6785ms, total 6928ms).",
+      "source": "desktop",
+      "prevHash": "a3e0e451a6a5974199417e4f6b46d284d3510b2d06e3a33e949c995793bd3550",
+      "hash": "0f69f8f51f90aa5f65737f48cf22d153e3912e39905da91553bf8c36ee086d90"
+    },
+    {
+      "id": "log_e33c1faac3d0",
+      "timestamp": "2026-12-22T09:01:15.846Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 4174ms, total 4278ms).",
+      "source": "desktop",
+      "prevHash": "0f69f8f51f90aa5f65737f48cf22d153e3912e39905da91553bf8c36ee086d90",
+      "hash": "fe3c816f0df7c3146bb701fe96193afe2212e7269963a562ed07a11c9802b72c"
+    },
+    {
+      "id": "log_2d2d0be370f7",
+      "timestamp": "2026-12-22T09:01:18.268Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 2262ms, total 2411ms).",
+      "source": "desktop",
+      "prevHash": "fe3c816f0df7c3146bb701fe96193afe2212e7269963a562ed07a11c9802b72c",
+      "hash": "2dda832ca4ddfb3dbac31ed0dbc27df74cc754c20ee6b086822919ad374e2cbb"
+    },
+    {
+      "id": "log_5b4a22b502a2",
+      "timestamp": "2026-12-22T09:01:24.665Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 5771ms, total 6387ms).",
+      "source": "desktop",
+      "prevHash": "2dda832ca4ddfb3dbac31ed0dbc27df74cc754c20ee6b086822919ad374e2cbb",
+      "hash": "67cc20e5424be410763ac6b8a476b13e49c2cf2a5432d31c1faf65886ce7cd41"
+    },
+    {
+      "id": "log_0cca9e6aeb67",
+      "timestamp": "2026-12-22T09:01:25.513Z",
+      "action": "Responded to owner query",
+      "target": "gemini-3.5-flash-lite",
+      "level": 0,
+      "approvalStatus": "auto",
+      "result": "Streamed via gemini-3.5-flash-lite (ttft 739ms, total 835ms).",
+      "source": "desktop",
+      "prevHash": "67cc20e5424be410763ac6b8a476b13e49c2cf2a5432d31c1faf65886ce7cd41",
+      "hash": "d8743f54efa0ae517ab3d518162ce15d40a9cc2f1aaa6fddcd127095b2b8d66b"
     }
   ],
   "devices": [],
   "deviceTokenHashes": {},
+  "ownerCredentialHash": null,
+  "sessions": [
+    {
+      "id": "ses_b68e439a9c02",
+      "tokenHash": "293ed6d840bcc5430911adad663aa72b1a5d1afe5b040b8e34d69c9ecf78f910",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T07:07:30.958Z",
+      "expiresAt": "2026-12-22T19:07:30.958Z",
+      "lastSeen": "2026-12-22T07:14:31.395Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_d72455a0072f",
+      "tokenHash": "2c17993e289a917cd21bcbe970c595664a3dd27ac99f3a8fb5d9b4cf31d63393",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T07:13:07.406Z",
+      "expiresAt": "2026-12-22T19:13:07.406Z",
+      "lastSeen": "2026-12-22T07:13:18.295Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_3de1753b172b",
+      "tokenHash": "18e7d12b84ce6b5374b48cb1c08585fe3ad2d6113ce0e0169ba0109c6824febc",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T07:14:01.101Z",
+      "expiresAt": "2026-12-22T19:14:01.101Z",
+      "lastSeen": "2026-12-22T07:14:08.364Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_f26a51d57acb",
+      "tokenHash": "a28cc428b8f41e683ff751723ebd70525380b6e68e1875673c5483e8982bf74b",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T07:14:32.681Z",
+      "expiresAt": "2026-12-22T19:14:32.681Z",
+      "lastSeen": "2026-12-22T07:14:32.681Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_2b82263a5370",
+      "tokenHash": "3e272a8812dab7d0050d85746abc13698de467acd8ac36de54e32ddb0fd1eabf",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:35:21.412Z",
+      "expiresAt": "2026-12-22T20:35:21.412Z",
+      "lastSeen": "2026-12-22T08:38:36.607Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_f94f076199ef",
+      "tokenHash": "7756e33c852fead2080a8386d7e72badb250fd65360f41119789f0f102434ff1",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:35:24.483Z",
+      "expiresAt": "2026-12-22T20:35:24.483Z",
+      "lastSeen": "2026-12-22T08:35:24.512Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_06e19880517b",
+      "tokenHash": "52f54719af18142f8f851f712b3fc417036638127ecdee6e546df78c87646610",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:35:48.175Z",
+      "expiresAt": "2026-12-22T20:35:48.175Z",
+      "lastSeen": "2026-12-22T08:36:27.497Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_6d99123e956c",
+      "tokenHash": "ca139ac08bb1222f17af0f77e84581c8da8a9c329abef67ca5c1dd91d428e5de",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:36:59.272Z",
+      "expiresAt": "2026-12-22T20:36:59.272Z",
+      "lastSeen": "2026-12-22T08:38:00.195Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_d16d2cb5fc5b",
+      "tokenHash": "464c2a007fde5265470dcdd9e9162a5aca8976c4de7df76d829085f5d96ee56f",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:38:08.175Z",
+      "expiresAt": "2026-12-22T20:38:08.175Z",
+      "lastSeen": "2026-12-22T08:38:08.193Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_81098e1f0d9a",
+      "tokenHash": "7875ce0758734142a0c0b043a68e01cd7b2154f058159266c36baf3c8295905c",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:41:12.364Z",
+      "expiresAt": "2026-12-22T20:41:12.364Z",
+      "lastSeen": "2026-12-22T08:41:12.432Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_3683f49627de",
+      "tokenHash": "2b42100ff7222af409db3901a07a6e751cb6a929b42aaab84688aa1227325aa4",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T08:56:13.226Z",
+      "expiresAt": "2026-12-22T20:56:13.226Z",
+      "lastSeen": "2026-12-22T09:02:03.251Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_0d36515f83d5",
+      "tokenHash": "003b96ac097e07523f2ef49fd5da921096c7443f6c45a2f66f17fcf990e069ac",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:00:46.960Z",
+      "expiresAt": "2026-12-22T21:00:46.960Z",
+      "lastSeen": "2026-12-22T09:01:24.672Z",
+      "revoked": false
+    },
+    {
+      "id": "ses_30efa278fc46",
+      "tokenHash": "1a048e2d55563a972d621e0db7e4eb0a05d5b498b446345e403550f567a15f36",
+      "role": "owner",
+      "deviceId": null,
+      "deviceName": "Host Browser",
+      "createdAt": "2026-12-22T09:02:09.302Z",
+      "expiresAt": "2026-12-22T21:02:09.302Z",
+      "lastSeen": "2026-12-22T09:02:09.302Z",
+      "revoked": false
+    }
+  ],
+  "failedPairAttempts": 0,
   "emergencyStopped": false,
   "emergencyReason": null
 }

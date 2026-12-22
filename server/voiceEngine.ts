@@ -26,7 +26,16 @@ export interface TtsSynthesisResult {
 export interface TtsProvider {
   readonly id: string;
   readonly offlineCapable: boolean;
-  synthesize(text: string, plan: VoiceSynthesisPlan): Promise<{ audioBase64: string; mimeType: string }>;
+  synthesize(
+    text: string,
+    plan: VoiceSynthesisPlan,
+    signal?: AbortSignal
+  ): Promise<{ audioBase64: string; mimeType: string }>;
+  synthesizeStream?(
+    text: string,
+    plan: VoiceSynthesisPlan,
+    signal?: AbortSignal
+  ): AsyncGenerator<{ data: Buffer; mimeType: string }, void, unknown>;
 }
 
 /**
@@ -185,38 +194,51 @@ export function buildVoiceSynthesisPlan(
 }
 
 export class GeminiTtsProvider implements TtsProvider {
-  readonly id = 'gemini-3.8-flash-lite-tts';
+  readonly id: string;
   readonly offlineCapable = false;
 
-  constructor(private readonly audioAi: GoogleGenAI) {}
+  constructor(
+    private readonly audioAi: GoogleGenAI,
+    readonly modelId: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' = 'gemini-3.8-flash-lite-tts'
+  ) {
+    this.id = modelId;
+  }
 
-  async synthesize(text: string, plan: VoiceSynthesisPlan): Promise<{ audioBase64: string; mimeType: string }> {
-    const interaction = await this.audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
+  async synthesize(
+    text: string,
+    plan: VoiceSynthesisPlan,
+    signal?: AbortSignal
+  ): Promise<{ audioBase64: string; mimeType: string }> {
+    const req = this.audioAi.interactions.create(
+      {
+        model: this.modelId,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: plan.style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
             {
-              type: 'speech_metadata',
-              style: plan.style,
+              language: plan.language,
+              voice: plan.voice,
             },
           ],
         },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: plan.language,
-            voice: plan.voice,
-          },
-        ],
+        store: false,
       },
-      store: false,
-    });
+      { ...(signal ? { signal } : {}), maxRetries: 0 }
+    );
 
+    const interaction = await req;
     const audio = interaction.output_audio;
     if (!audio?.data) {
       throw new Error('TTS model returned no audio payload.');
@@ -226,16 +248,63 @@ export class GeminiTtsProvider implements TtsProvider {
       mimeType: audio.mime_type || 'audio/wav',
     };
   }
+
+  async *synthesizeStream(
+    text: string,
+    plan: VoiceSynthesisPlan,
+    signal?: AbortSignal
+  ): AsyncGenerator<{ data: Buffer; mimeType: string }, void, unknown> {
+    const stream = await this.audioAi.interactions.create(
+      {
+        model: this.modelId,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: plan.style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: 24000 },
+        generation_config: {
+          speech_config: [
+            {
+              language: plan.language,
+              voice: plan.voice,
+            },
+          ],
+        },
+        stream: true,
+        store: false,
+      },
+      { ...(signal ? { signal } : {}), maxRetries: 0 }
+    );
+
+    for await (const event of stream) {
+      if (signal?.aborted) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+        yield {
+          data: Buffer.from(event.delta.data, 'base64'),
+          mimeType: 'audio/l16;rate=24000',
+        };
+      }
+    }
+  }
 }
 
 export async function synthesizeWithProvider(
   provider: TtsProvider,
   text: string,
   preference: LanguagePreference = 'auto',
-  gender: VoiceGender = 'female'
+  gender: VoiceGender = 'female',
+  signal?: AbortSignal
 ): Promise<TtsSynthesisResult> {
   const plan = buildVoiceSynthesisPlan(text, preference, provider.id, gender);
-  const audio = await provider.synthesize(text, plan);
+  const audio = await provider.synthesize(text, plan, signal);
   return {
     audioBase64: audio.audioBase64,
     mimeType: audio.mimeType,
